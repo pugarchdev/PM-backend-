@@ -1,4 +1,7 @@
 import { Router, Response } from 'express';
+import multer from 'multer';
+import path from 'path';
+import * as XLSX from 'xlsx';
 import { prisma } from '../../lib/prisma.js';
 import {
   AuthRequest,
@@ -23,8 +26,19 @@ import {
   clearUserHierarchyCache,
 } from '../services/authorizationService.js';
 import { sendPreRegistrationEmail, resolvePortalUrl } from '../services/emailService.js';
+import {
+  BulkImportError,
+  MAX_BULK_IMPORT_FILE_BYTES,
+  parseAndValidateBulkUsers,
+} from '../utils/bulkUserImport.js';
 
 const router = Router();
+
+const bulkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_BULK_IMPORT_FILE_BYTES },
+});
+const ALLOWED_BULK_EXTENSIONS = new Set(['.xls', '.xlsx', '.csv']);
 
 /**
  * GET /api/users/summary
@@ -512,6 +526,305 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
   } catch (error: any) {
     console.error('Pre-registration error:', error);
     res.status(500).json({ error: 'Failed to pre-register user' });
+  }
+});
+
+/**
+ * GET /api/users/bulk-template
+ * Generates and downloads an .xlsx template with assignable roles for bulk pre-registration.
+ */
+router.get('/bulk-template', requireAuth, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
+  try {
+    const activeRoles = await prisma.role.findMany({
+      where: { isActive: true },
+      orderBy: { rank: 'asc' },
+    });
+
+    const assignableRoles = activeRoles.filter(
+      (r) =>
+        canManageTargetRank(req.user!, r.rank) &&
+        (isUnrestrictedUser(req.user) || !r.bypassPermissions)
+    );
+
+    const exampleRoleName = assignableRoles[assignableRoles.length - 1]?.name || assignableRoles[0]?.name || 'Employee';
+
+    const wb = XLSX.utils.book_new();
+    const usersSheetData = [
+      ['name', 'email', 'phone', 'role', 'department', 'managerEmail'],
+      ['Example User (replace or delete)', 'example.user@company.com', '9876543210', exampleRoleName, 'Operations', ''],
+    ];
+    const usersSheet = XLSX.utils.aoa_to_sheet(usersSheetData);
+    XLSX.utils.book_append_sheet(wb, usersSheet, 'Users');
+
+    const rolesSheetData = [
+      ['role', 'rank'],
+      ...assignableRoles.map((r) => [r.name, r.rank]),
+    ];
+    const rolesSheet = XLSX.utils.aoa_to_sheet(rolesSheetData);
+    XLSX.utils.book_append_sheet(wb, rolesSheet, 'Assignable Roles');
+
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="bulk-users-template.xlsx"'
+    );
+    res.send(buffer);
+  } catch (error: any) {
+    console.error('Bulk template generation error:', error);
+    res.status(500).json({ error: 'Failed to generate bulk user template' });
+  }
+});
+
+/**
+ * POST /api/users/bulk-pre-register
+ * Parses and validates .xls/.xlsx/.csv spreadsheet, supports dryRun preview and batched invite emails.
+ */
+router.post('/bulk-pre-register', requireAuth, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
+  try {
+    await new Promise<void>((resolve, reject) => {
+      bulkUpload.single('file')(req, res, (err: any) => {
+        if (err) return reject(err);
+        resolve();
+      });
+    });
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'Spreadsheet file is required (field name: "file").' });
+    }
+
+    const ext = path.extname(req.file.originalname || '').toLowerCase();
+    if (!ALLOWED_BULK_EXTENSIONS.has(ext)) {
+      return res.status(400).json({
+        error: 'Invalid file format. Only .xls, .xlsx, and .csv files are supported.',
+      });
+    }
+
+    const dryRun =
+      req.body?.dryRun === true ||
+      req.body?.dryRun === 'true' ||
+      req.query?.dryRun === 'true';
+    const sendEmails =
+      req.body?.sendEmails === true ||
+      req.body?.sendEmails === 'true' ||
+      req.query?.sendEmails === 'true';
+    const portalUrl = resolvePortalUrl(req, req.body?.portalUrl);
+
+    const parsed = await parseAndValidateBulkUsers(req.file.buffer, req.user!);
+
+    if (dryRun) {
+      return res.status(200).json({
+        dryRun: true,
+        totalRows: parsed.totalRows,
+        validCount: parsed.validCount,
+        invalidCount: parsed.invalidCount,
+        rows: parsed.rows.map(({ resolved, ...rest }) => rest),
+      });
+    }
+
+    const createdUsers: Array<{
+      id: string;
+      name: string;
+      email: string;
+      phone: string;
+      role: string;
+      department: string;
+    }> = [];
+    const results: Array<{
+      rowNumber: number;
+      name: string;
+      email: string;
+      phone: string;
+      role: string;
+      department: string;
+      managerEmail: string;
+      status: 'created' | 'failed';
+      errors: string[];
+    }> = [];
+
+    for (const row of parsed.rows) {
+      if (row.status === 'invalid' || !row.resolved) {
+        results.push({
+          rowNumber: row.rowNumber,
+          name: row.name,
+          email: row.email,
+          phone: row.phone,
+          role: row.role,
+          department: row.department,
+          managerEmail: row.managerEmail,
+          status: 'failed',
+          errors: row.errors,
+        });
+        continue;
+      }
+
+      try {
+        const created = await prisma.user.create({
+          data: {
+            name: row.name,
+            email: row.email,
+            phone: row.phone,
+            role: row.resolved.roleName,
+            roleId: row.resolved.roleId,
+            managerId: row.resolved.managerId,
+            department: row.department,
+            avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(row.name)}`,
+            isSignupCompleted: false,
+          },
+        });
+
+        if (row.resolved.autoAddToProjects) {
+          await addUserToAllExistingProjects(created.id);
+        }
+
+        createdUsers.push({
+          id: created.id,
+          name: created.name,
+          email: created.email,
+          phone: created.phone || row.phone,
+          role: created.role,
+          department: created.department || 'Operations',
+        });
+
+        results.push({
+          rowNumber: row.rowNumber,
+          name: created.name,
+          email: created.email,
+          phone: created.phone || row.phone,
+          role: created.role,
+          department: created.department || 'Operations',
+          managerEmail: row.managerEmail,
+          status: 'created',
+          errors: [],
+        });
+      } catch (createErr: any) {
+        results.push({
+          rowNumber: row.rowNumber,
+          name: row.name,
+          email: row.email,
+          phone: row.phone,
+          role: row.role,
+          department: row.department,
+          managerEmail: row.managerEmail,
+          status: 'failed',
+          errors: [createErr?.code === 'P2002' ? 'Email/phone already registered' : 'Failed to create user'],
+        });
+      }
+    }
+
+    let emailsSent = 0;
+    let emailsFailed = 0;
+    let emailsSkippedReason: string | null = null;
+
+    if (sendEmails && createdUsers.length > 0) {
+      if (createdUsers.length > 15) {
+        emailsSkippedReason =
+          'Skipped automatic emails for >15 users to prevent timeout. Use Resend Invite on pending users.';
+      } else {
+        const BATCH_SIZE = 3;
+        for (let i = 0; i < createdUsers.length; i += BATCH_SIZE) {
+          const batch = createdUsers.slice(i, i + BATCH_SIZE);
+          const outcomes = await Promise.allSettled(
+            batch.map((u) =>
+              sendPreRegistrationEmail({
+                to: u.email,
+                name: u.name,
+                phone: u.phone,
+                role: u.role,
+                department: u.department,
+                portalUrl,
+              })
+            )
+          );
+          for (const outcome of outcomes) {
+            if (outcome.status === 'fulfilled' && outcome.value?.delivered) {
+              emailsSent++;
+            } else {
+              emailsFailed++;
+            }
+          }
+        }
+      }
+    }
+
+    res.status(201).json({
+      dryRun: false,
+      totalRows: parsed.totalRows,
+      createdCount: createdUsers.length,
+      failedCount: parsed.totalRows - createdUsers.length,
+      emailsSent,
+      emailsFailed,
+      emailsSkippedReason,
+      results,
+    });
+  } catch (error: any) {
+    if (error instanceof multer.MulterError) {
+      if (error.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ error: 'Spreadsheet file size must not exceed 2 MB.' });
+      }
+      return res.status(400).json({ error: error.message });
+    }
+    if (error instanceof BulkImportError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error('Bulk pre-registration error:', error);
+    res.status(500).json({ error: 'Failed to process bulk user pre-registration' });
+  }
+});
+
+/**
+ * POST /api/users/:id/resend-invite
+ * Resends the pre-registration activation email to a pending user.
+ */
+router.post('/:id/resend-invite', requireAuth, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
+  try {
+    const targetUser = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      include: { roleDefinition: true },
+    });
+
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    if (targetUser.deletedAt !== null) {
+      return res.status(400).json({ error: 'Cannot send invite to a deleted user.' });
+    }
+    if (targetUser.isSignupCompleted) {
+      return res.status(400).json({ error: 'User has already completed signup.' });
+    }
+
+    const targetRoleRank =
+      targetUser.roleDefinition?.rank ??
+      (targetUser.role === 'CEO' || targetUser.role === 'HR'
+        ? 1
+        : targetUser.role === 'CTO'
+        ? 2
+        : targetUser.role === 'Employee'
+        ? 3
+        : 4);
+
+    if (!canManageTargetRank(req.user!, targetRoleRank)) {
+      return res.status(403).json({ error: 'Cannot resend invite for a user at or above your hierarchy level' });
+    }
+
+    const portalUrl = resolvePortalUrl(req, req.body?.portalUrl);
+    await sendPreRegistrationEmail({
+      to: targetUser.email,
+      name: targetUser.name,
+      phone: targetUser.phone || '',
+      role: targetUser.role,
+      department: targetUser.department || 'Operations',
+      portalUrl,
+    });
+
+    res.status(200).json({ message: 'Invitation email resent successfully.' });
+  } catch (error: any) {
+    console.error('Resend invite error:', error);
+    res.status(500).json({ error: 'Failed to resend invitation email' });
   }
 });
 
