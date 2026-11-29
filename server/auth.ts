@@ -7,6 +7,7 @@ import {
   isUnrestrictedUser,
   registerAuthCacheInvalidator,
 } from './services/permissionService.js';
+import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -187,83 +188,83 @@ registerAuthCacheInvalidator(invalidateUserAuthCache);
 
 /**
  * Server-side RBAC & Authentication Middleware
- * Reads user identifier from Authorization header (Bearer <userId>) or cookie (ff_user_id).
- * If none provided, defaults to default user (CEO Eleanor Foley or Marcus Vance) for initial load.
+ * Extracts cryptographically signed session JWT from Authorization header (Bearer <token>)
+ * or HttpOnly cookie (ff_session / ff_user_id). Never accepts raw unsigned userIds.
  */
 export async function authenticate(req: AuthRequest, res: Response, next: NextFunction) {
-  let userId: string | undefined;
+  let token: string | null = null;
 
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    userId = authHeader.substring(7).trim();
-  } else if (req.headers['x-user-id']) {
-    userId = String(req.headers['x-user-id']).trim();
+    token = authHeader.substring(7).trim();
   } else if (req.headers.cookie) {
-    const cookies = req.headers.cookie.split(';');
-    for (const cookie of cookies) {
-      const [name, val] = cookie.trim().split('=');
-      if (name === 'ff_user_id' && val) {
-        userId = decodeURIComponent(val);
-        break;
-      }
-    }
+    token = extractSessionTokenFromCookies(req.headers.cookie);
+  }
+
+  const verified = verifySessionToken(token);
+  const userId = verified?.userId;
+
+  if (!userId) {
+    req.user = undefined;
+    return next();
   }
 
   try {
-    if (userId) {
-      const now = Date.now();
-      const cached = authUserCache.get(userId);
-      if (cached && cached.expiresAt > now) {
-        req.user = cached.user;
+    const now = Date.now();
+    const cached = authUserCache.get(userId);
+    if (cached && cached.expiresAt > now) {
+      req.user = cached.user;
+      return next();
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { roleDefinition: true },
+    });
+
+    if (user) {
+      if ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined) {
+        authUserCache.delete(user.id);
+        req.user = undefined;
         return next();
       }
+      const roleDef = user.roleDefinition;
+      const roleName = roleDef?.name || user.role;
+      const roleRank = roleDef?.rank ?? (user.role === 'CEO' ? 1 : user.role === 'CTO' || user.role === 'ProjectOwner' ? 2 : user.role === 'Intern' ? 4 : 3);
+      const isExecutive = roleDef?.isExecutive ?? (user.role === 'CEO');
+      const canManageUsers = roleDef?.canManageUsers ?? (user.role === 'CEO');
+      const bypassPermissions = roleDef?.bypassPermissions ?? false;
+      const permissions = bypassPermissions ? [] : await getUserPermissionKeys(user.id);
 
-      const user = await prisma.user.findUnique({
-        where: { id: userId },
-        include: { roleDefinition: true },
-      });
+      const authUser: AuthenticatedUser = {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        phone: (user as any).phone || null,
+        role: roleName,
+        roleId: user.roleId || roleDef?.id || null,
+        roleRank,
+        isExecutive,
+        canManageUsers,
+        bypassPermissions,
+        permissions,
+        managerId: user.managerId || null,
+        department: user.department,
+        avatarUrl: user.avatarUrl,
+        isSignupCompleted: (user as any).isSignupCompleted ?? true,
+        createdAt: user.createdAt,
+        updatedAt: user.updatedAt,
+      };
 
-      if (user) {
-        if ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined) {
-          authUserCache.delete(user.id);
-          req.user = undefined;
-          return next();
-        }
-        const roleDef = user.roleDefinition;
-        const roleName = roleDef?.name || user.role;
-        const roleRank = roleDef?.rank ?? (user.role === 'CEO' ? 1 : user.role === 'CTO' || user.role === 'ProjectOwner' ? 2 : user.role === 'Intern' ? 4 : 3);
-        const isExecutive = roleDef?.isExecutive ?? (user.role === 'CEO');
-        const canManageUsers = roleDef?.canManageUsers ?? (user.role === 'CEO');
-        const bypassPermissions = roleDef?.bypassPermissions ?? false;
-        const permissions = bypassPermissions ? [] : await getUserPermissionKeys(user.id);
-
-        const authUser: AuthenticatedUser = {
-          id: user.id,
-          name: user.name,
-          email: user.email,
-          phone: (user as any).phone || null,
-          role: roleName,
-          roleId: user.roleId || roleDef?.id || null,
-          roleRank,
-          isExecutive,
-          canManageUsers,
-          bypassPermissions,
-          permissions,
-          managerId: user.managerId || null,
-          department: user.department,
-          avatarUrl: user.avatarUrl,
-          isSignupCompleted: (user as any).isSignupCompleted ?? true,
-          createdAt: user.createdAt,
-          updatedAt: user.updatedAt,
-        };
-
-        authUserCache.set(user.id, { user: authUser, expiresAt: Date.now() + 30_000 });
-        req.user = authUser;
-      }
+      authUserCache.set(user.id, { user: authUser, expiresAt: Date.now() + 30_000 });
+      req.user = authUser;
+    } else {
+      req.user = undefined;
     }
     next();
   } catch (error) {
     console.error('Authentication middleware error:', error);
+    req.user = undefined;
     next();
   }
 }

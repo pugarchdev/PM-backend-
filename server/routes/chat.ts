@@ -458,6 +458,19 @@ router.post('/projects/:id/chat/conversations/:conversationId/read', requireAuth
     const { id: projectId, conversationId } = req.params;
     const user = req.user!;
 
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    if (!hasAccess) {
+      return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
+    }
+
+    const conversation = await prisma.chatConversation.findFirst({
+      where: { id: conversationId, projectId },
+      select: { id: true },
+    });
+    if (!conversation) {
+      return res.status(404).json({ error: 'Conversation not found in this project.' });
+    }
+
     await prisma.chatReadState.upsert({
       where: { projectId_userId_conversationId: { projectId, userId: user.id, conversationId } },
       update: { lastReadAt: new Date() },
@@ -671,6 +684,12 @@ router.post('/projects/:id/chat/read', requireAuth, async (req: AuthRequest, res
   try {
     const { id: projectId } = req.params;
     const user = req.user!;
+
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    if (!hasAccess) {
+      return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
+    }
+
     const group = await getOrCreateGroupConversation(projectId);
 
     await prisma.chatReadState.upsert({

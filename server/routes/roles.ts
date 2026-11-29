@@ -111,6 +111,16 @@ router.post('/', requireAuth, requireCanManageUsers, async (req: AuthRequest, re
       return res.status(400).json({ error: 'Rank must be a positive integer (e.g. 1 for Executive, 2, 3, etc.).' });
     }
 
+    if (!canManageTargetRank(req.user!, parsedRank)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot create a role at or above your hierarchy rank.' });
+    }
+
+    if (!isUnrestrictedUser(req.user) && (Boolean(bypassPermissions) || Boolean(isExecutive) || Boolean(canManageUsers))) {
+      return res.status(403).json({
+        error: 'Forbidden: Only unrestricted administrators can grant executive, user-management, or permission-bypass privileges.',
+      });
+    }
+
     const cleanName = name.trim();
 
     const existing = await prisma.role.findUnique({
@@ -157,6 +167,15 @@ router.patch('/:id', requireAuth, requireCanManageUsers, async (req: AuthRequest
       return res.status(404).json({ error: 'Role not found' });
     }
 
+    const callerUnrestricted = isUnrestrictedUser(req.user);
+    if (!callerUnrestricted && (existing.bypassPermissions || existing.isExecutive)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot modify an executive or unrestricted role.' });
+    }
+
+    if (!canManageTargetRank(req.user!, existing.rank)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot modify a role at or above your hierarchy rank.' });
+    }
+
     const updateData: any = {};
 
     if (name !== undefined) {
@@ -178,7 +197,24 @@ router.patch('/:id', requireAuth, requireCanManageUsers, async (req: AuthRequest
       if (isNaN(parsedRank) || parsedRank < 1) {
         return res.status(400).json({ error: 'Rank must be a positive integer.' });
       }
+      if (!canManageTargetRank(req.user!, parsedRank)) {
+        return res.status(403).json({ error: 'Forbidden: Cannot set a role rank at or above your own hierarchy rank.' });
+      }
       updateData.rank = parsedRank;
+    }
+
+    if (
+      !callerUnrestricted &&
+      ((isExecutive !== undefined && Boolean(isExecutive) !== existing.isExecutive) ||
+        (canManageUsers !== undefined && Boolean(canManageUsers) !== existing.canManageUsers) ||
+        (bypassPermissions !== undefined && Boolean(bypassPermissions) !== existing.bypassPermissions) ||
+        Boolean(isExecutive) ||
+        Boolean(canManageUsers) ||
+        Boolean(bypassPermissions))
+    ) {
+      return res.status(403).json({
+        error: 'Forbidden: Only unrestricted administrators can modify executive, user-management, or permission-bypass privileges.',
+      });
     }
 
     if (isExecutive !== undefined) updateData.isExecutive = Boolean(isExecutive);
@@ -221,6 +257,14 @@ router.delete('/:id', requireAuth, requireCanManageUsers, async (req: AuthReques
 
     if (!role) {
       return res.status(404).json({ error: 'Role not found' });
+    }
+
+    if (!isUnrestrictedUser(req.user) && (role.bypassPermissions || role.isExecutive)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot delete an executive or unrestricted role.' });
+    }
+
+    if (!canManageTargetRank(req.user!, role.rank)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot delete a role at or above your hierarchy rank.' });
     }
 
     // If users are assigned to this role, do not hard-delete; deactivate it instead

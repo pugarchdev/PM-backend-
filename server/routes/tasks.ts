@@ -160,9 +160,9 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     // Server-side pagination
     const isPaginated = req.query.page !== undefined || req.query.limit !== undefined;
     const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
-    const limit = Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10);
+    const limit = Math.min(Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10), 200);
     const skip = isPaginated ? (page - 1) * limit : undefined;
-    const take = isPaginated ? limit : undefined;
+    const take = isPaginated ? limit : 500;
 
     const [tasks, totalCount] = await Promise.all([
       prisma.task.findMany({

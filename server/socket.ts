@@ -2,20 +2,31 @@ import { Server as SocketIOServer, Socket } from 'socket.io';
 import type { Server as HTTPServer } from 'http';
 import { prisma } from '../lib/prisma.js';
 import { canAccessProjectChat } from './routes/chat.js';
+import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
+import { isAllowedOrigin } from './utils/origins.js';
 
 let io: SocketIOServer | null = null;
 
-// Helper to authenticate a socket with a given userId
-export async function authenticateSocket(socket: Socket, userId: string): Promise<boolean> {
+// Helper to verify a signed session token and attach the active user to the socket
+async function authenticateSocketToken(socket: Socket, token: string | null | undefined): Promise<boolean> {
+  const verified = verifySessionToken(token);
+  if (!verified?.userId) {
+    return false;
+  }
+
   try {
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
+    const user = await (prisma.user as any).findFirst({
+      where: {
+        id: verified.userId,
+        deletedAt: null,
+        isSignupCompleted: true,
+      },
       select: { id: true, name: true, email: true, role: true },
     });
 
     if (user) {
+      socket.data.userId = user.id;
       socket.data.user = user;
-      socket.join(`user:${user.id}`);
       return true;
     }
   } catch (err) {
@@ -28,8 +39,10 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
   io = new SocketIOServer(httpServer, {
     cors: {
       origin: (origin, callback) => {
-        // Allow dynamic origin reflection for credentials compatibility across domains
-        callback(null, true);
+        if (!origin || isAllowedOrigin(origin)) {
+          return callback(null, true);
+        }
+        return callback(new Error('Not allowed by CORS'));
       },
       methods: ['GET', 'POST'],
       credentials: true,
@@ -40,89 +53,69 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
     allowEIO3: true,
   });
 
-  // Socket Authentication Middleware
+  // Fail-closed Socket Authentication Middleware
   io.use(async (socket: Socket, next) => {
     try {
-      // Check auth object, query parameters, custom headers, or cookie
-      const authUserId = socket.handshake.auth?.userId;
-      const queryUserId = socket.handshake.query?.userId as string | undefined;
-      const headerUserId = socket.handshake.headers['x-user-id'] as string | undefined;
-      const cookieHeader = socket.handshake.headers.cookie;
-      let userId: string | null = authUserId || queryUserId || headerUserId || null;
+      let token: string | null = null;
 
-      if (!userId && cookieHeader) {
-        const match = cookieHeader.match(/ff_user_id=([^;]+)/);
-        if (match && match[1]) {
-          userId = decodeURIComponent(match[1]);
+      if (typeof socket.handshake.auth?.token === 'string' && socket.handshake.auth.token.trim()) {
+        token = socket.handshake.auth.token.trim();
+      } else {
+        const authHeader = socket.handshake.headers.authorization;
+        if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+          token = authHeader.substring(7).trim();
+        } else if (typeof socket.handshake.headers.cookie === 'string') {
+          token = extractSessionTokenFromCookies(socket.handshake.headers.cookie);
         }
       }
 
-      if (userId) {
-        await authenticateSocket(socket, userId);
+      const isAuthenticated = await authenticateSocketToken(socket, token);
+      if (!isAuthenticated) {
+        return next(new Error('Unauthorized'));
       }
-      next();
+
+      return next();
     } catch (err) {
       console.error('[Socket] Authentication middleware error:', err);
-      next();
+      return next(new Error('Unauthorized'));
     }
   });
 
   io.on('connection', (socket: Socket) => {
-    // If authenticated during handshake, join user's private room for direct notifications
-    if (socket.data?.user?.id) {
-      socket.join(`user:${socket.data.user.id}`);
+    // Join authenticated user's private room for direct notifications
+    const authenticatedUserId = socket.data?.userId as string | undefined;
+    if (authenticatedUserId) {
+      socket.join(`user:${authenticatedUserId}`);
     }
 
-    // Dynamic authentication event for post-handshake user identification
-    socket.on('authenticate', async ({ userId }: { userId: string }, callback?: (res: any) => void) => {
-      if (userId) {
-        const success = await authenticateSocket(socket, userId);
-        if (success) {
-          if (callback) callback({ success: true, user: socket.data.user });
-          return;
-        }
-      }
-      if (callback) callback({ error: 'Authentication failed' });
-    });
-
-    // Join Project Room with membership check
-    socket.on('join:project', async (data: string | { projectId: string; userId?: string }, callback?: (res: any) => void) => {
+    // Join Project Room with membership check (uses socket.data.userId exclusively)
+    socket.on('join:project', async (data: string | { projectId: string }, callback?: (res: any) => void) => {
       try {
         const projectId = typeof data === 'string' ? data : data?.projectId;
-        const providedUserId = typeof data === 'object' ? data?.userId : undefined;
 
-        if (!projectId) {
+        if (!projectId || typeof projectId !== 'string') {
           if (callback) callback({ error: 'Project ID is required' });
           return;
         }
 
-        // Dynamically resolve user from socket.data or fallback credentials
-        let user = socket.data?.user;
-        if (!user?.id) {
-          const fallbackUserId = providedUserId || socket.handshake.auth?.userId || socket.handshake.query?.userId;
-          if (fallbackUserId) {
-            await authenticateSocket(socket, fallbackUserId as string);
-            user = socket.data?.user;
-          }
-        }
+        const user = socket.data?.user;
+        const userId = socket.data?.userId as string | undefined;
 
-        // Must be authenticated
-        if (!user?.id) {
-          console.warn(`[Socket] Unauthorized join:project for unauthenticated socket ${socket.id} on project ${projectId}`);
+        if (!userId || !user?.id) {
           if (callback) callback({ error: 'Unauthorized: Authentication required' });
           return;
         }
 
         // Check permission using unified canAccessProjectChat
-        const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+        const hasAccess = await canAccessProjectChat(userId, user.role, projectId);
         if (!hasAccess) {
-          console.warn(`[Socket] Access denied: User ${user.name} (${user.id}) cannot access project ${projectId}`);
+          console.warn(`[Socket] Access denied: User ${user.name} (${userId}) cannot access project ${projectId}`);
           if (callback) callback({ error: 'Unauthorized to join project room' });
           return;
         }
 
         socket.join(`project:${projectId}`);
-        console.log(`[Socket] User ${user.name} (${user.id}) successfully joined project:${projectId}`);
+        console.log(`[Socket] User ${user.name} (${userId}) successfully joined project:${projectId}`);
         if (callback) callback({ success: true, room: `project:${projectId}` });
       } catch (err) {
         console.error('[Socket] Failed to join project room:', err);
@@ -133,25 +126,47 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
     // Leave Project Room
     socket.on('leave:project', (data: string | { projectId: string }) => {
       const projectId = typeof data === 'string' ? data : data?.projectId;
-      if (projectId) {
+      if (projectId && typeof projectId === 'string') {
         socket.leave(`project:${projectId}`);
       }
     });
 
     // Typing Indicators (supports group and private direct messages)
-    socket.on('typing:start', ({ projectId, conversationId, recipientId, userName }: { projectId: string; conversationId?: string; recipientId?: string; userName: string }) => {
+    socket.on('typing:start', (payload: { projectId?: string; conversationId?: string; recipientId?: string; userName?: string }) => {
+      const userId = socket.data?.userId as string | undefined;
+      if (!userId || !payload || typeof payload !== 'object') return;
+
+      const { projectId, conversationId, recipientId } = payload;
+      if (projectId !== undefined && typeof projectId !== 'string') return;
+      if (conversationId !== undefined && typeof conversationId !== 'string') return;
+      if (recipientId !== undefined && typeof recipientId !== 'string') return;
+
+      if (!projectId || !socket.rooms.has(`project:${projectId}`)) return;
+
+      const senderName = socket.data?.user?.name || (typeof payload.userName === 'string' ? payload.userName : 'Someone');
       if (recipientId) {
-        emitToUser(recipientId, 'chat:typing', { projectId, conversationId, userName, isTyping: true });
-      } else if (projectId) {
-        socket.to(`project:${projectId}`).emit('chat:typing', { projectId, conversationId, userName, isTyping: true });
+        emitToUser(recipientId, 'chat:typing', { projectId, conversationId, userName: senderName, isTyping: true });
+      } else {
+        socket.to(`project:${projectId}`).emit('chat:typing', { projectId, conversationId, userName: senderName, isTyping: true });
       }
     });
 
-    socket.on('typing:stop', ({ projectId, conversationId, recipientId, userName }: { projectId: string; conversationId?: string; recipientId?: string; userName: string }) => {
+    socket.on('typing:stop', (payload: { projectId?: string; conversationId?: string; recipientId?: string; userName?: string }) => {
+      const userId = socket.data?.userId as string | undefined;
+      if (!userId || !payload || typeof payload !== 'object') return;
+
+      const { projectId, conversationId, recipientId } = payload;
+      if (projectId !== undefined && typeof projectId !== 'string') return;
+      if (conversationId !== undefined && typeof conversationId !== 'string') return;
+      if (recipientId !== undefined && typeof recipientId !== 'string') return;
+
+      if (!projectId || !socket.rooms.has(`project:${projectId}`)) return;
+
+      const senderName = socket.data?.user?.name || (typeof payload.userName === 'string' ? payload.userName : 'Someone');
       if (recipientId) {
-        emitToUser(recipientId, 'chat:typing', { projectId, conversationId, userName, isTyping: false });
-      } else if (projectId) {
-        socket.to(`project:${projectId}`).emit('chat:typing', { projectId, conversationId, userName, isTyping: false });
+        emitToUser(recipientId, 'chat:typing', { projectId, conversationId, userName: senderName, isTyping: false });
+      } else {
+        socket.to(`project:${projectId}`).emit('chat:typing', { projectId, conversationId, userName: senderName, isTyping: false });
       }
     });
 

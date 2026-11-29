@@ -59,11 +59,17 @@ async function validateIssueSubProjectAndAssignee(
   return { subProjectName };
 }
 
+const SERVERLESS_MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES) || Math.floor(4.5 * 1024 * 1024);
+
+function safeIssueErrorMessage(error: any, fallback: string): string {
+  return process.env.NODE_ENV === 'production' ? fallback : error?.message || fallback;
+}
+
 // Configure multer memory storage for evidence attachments
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: MAX_EVIDENCE_FILE_SIZE_BYTES,
+    fileSize: Math.min(MAX_EVIDENCE_FILE_SIZE_BYTES, SERVERLESS_MAX_UPLOAD_BYTES),
     files: MAX_EVIDENCE_ATTACHMENTS,
   },
 });
@@ -463,7 +469,7 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
       await cleanupEvidenceFiles(uploadedS3Keys);
     }
     console.error('Failed to raise issue:', error);
-    res.status(500).json({ error: error.message || 'Failed to raise issue' });
+    res.status(500).json({ error: safeIssueErrorMessage(error, 'Failed to raise issue') });
   }
 });
 
@@ -497,7 +503,8 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: 'Issue not found' });
     }
 
-    if (user.role !== 'CEO') {
+    const ctx = await getUserHierarchyContext(user.id);
+    if (!ctx.isExecutive && !ctx.bypassPermissions) {
       const isOwner = issue.project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: issue.projectId, userId: user.id } },
@@ -541,7 +548,8 @@ router.get('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReques
     }
 
     // Access authorization check
-    if (user.role !== 'CEO') {
+    const ctx = await getUserHierarchyContext(user.id);
+    if (!ctx.isExecutive && !ctx.bypassPermissions) {
       const isOwner = issue.project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: issue.projectId, userId: user.id } },
@@ -760,7 +768,7 @@ router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     console.error('Failed to delete issue:', error);
-    res.status(500).json({ error: error.message || 'Failed to delete issue' });
+    res.status(500).json({ error: safeIssueErrorMessage(error, 'Failed to delete issue') });
   }
 });
 
@@ -814,7 +822,7 @@ router.delete('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReq
     });
   } catch (error: any) {
     console.error('Failed to delete attachment:', error);
-    res.status(500).json({ error: error.message || 'Failed to delete attachment' });
+    res.status(500).json({ error: safeIssueErrorMessage(error, 'Failed to delete attachment') });
   }
 });
 

@@ -4,7 +4,7 @@ import { AuthRequest, requireAuth } from '../auth.js';
 import { determineApprovalRoute } from '../../lib/calculations.js';
 import { formatCurrency } from '../../lib/currency.js';
 import { createNotification } from '../services/notificationService.js';
-import { getUserHierarchyContext, canManageProject } from '../services/authorizationService.js';
+import { getUserHierarchyContext, canManageProject, canViewProject } from '../services/authorizationService.js';
 
 const router = Router();
 
@@ -17,7 +17,11 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
 
     let whereClause: any = {};
     if (projectId && projectId !== 'ALL') {
-      whereClause.projectId = String(projectId);
+      const targetProjectId = String(projectId);
+      if (!canViewProject(ctx, targetProjectId)) {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this project.' });
+      }
+      whereClause.projectId = targetProjectId;
     } else if (!ctx.isExecutive) {
       whereClause = {
         OR: [

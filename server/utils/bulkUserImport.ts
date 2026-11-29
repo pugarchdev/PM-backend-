@@ -1,4 +1,5 @@
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
+import { Readable } from 'stream';
 import { prisma } from '../../lib/prisma.js';
 import { isValidEmail, isValidPhone, normalizeEmail } from '../auth.js';
 import { canManageTargetRank, isUnrestrictedUser } from '../services/permissionService.js';
@@ -33,70 +34,122 @@ export interface ValidatedBulkUserRow {
   };
 }
 
-function formatCellAsString(sheet: XLSX.WorkSheet, rowIdx: number, colIdx: number, fallbackVal: unknown): string {
-  const addr = XLSX.utils.encode_cell({ r: rowIdx, c: colIdx });
-  const cell = sheet[addr];
-  if (cell) {
-    if (cell.t === 'n' && typeof cell.v === 'number') {
-      const formatted = typeof cell.w === 'string' ? cell.w.trim() : '';
-      if (formatted && !/[eE][+-]?\d+/.test(formatted)) {
-        return formatted;
+function extractExcelJsCellString(val: ExcelJS.CellValue): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '';
+    return val.toLocaleString('fullwide', { useGrouping: false });
+  }
+  if (typeof val === 'string' || typeof val === 'boolean') {
+    return String(val).trim();
+  }
+  if (val instanceof Date) {
+    return val.toISOString();
+  }
+  if (typeof val === 'object') {
+    if ('richText' in val && Array.isArray((val as any).richText)) {
+      return (val as any).richText.map((part: any) => String(part?.text ?? '')).join('').trim();
+    }
+    if ('text' in val && (val as any).text !== undefined) {
+      const inner = (val as any).text;
+      if (typeof inner === 'object' && inner !== null && 'richText' in inner) {
+        return extractExcelJsCellString(inner);
       }
-      return cell.v.toLocaleString('fullwide', { useGrouping: false });
+      return String(inner).trim();
     }
-    if (typeof cell.w === 'string' && cell.w.trim() !== '') {
-      return cell.w.trim();
+    if ('hyperlink' in val && (val as any).hyperlink !== undefined) {
+      return String((val as any).hyperlink).trim();
     }
-    if (cell.v !== undefined && cell.v !== null) {
-      return String(cell.v).trim();
+    if ('result' in val) {
+      return extractExcelJsCellString((val as any).result as ExcelJS.CellValue);
     }
   }
-  return fallbackVal !== undefined && fallbackVal !== null ? String(fallbackVal).trim() : '';
+  return String(val).trim();
+}
+
+function isLegacyXlsBuffer(buffer: Buffer): boolean {
+  return (
+    buffer.length >= 8 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0 &&
+    buffer[4] === 0xa1 &&
+    buffer[5] === 0xb1 &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0xe1
+  );
+}
+
+function isZipXlsxBuffer(buffer: Buffer): boolean {
+  return buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
 }
 
 export async function parseAndValidateBulkUsers(
   buffer: Buffer,
-  actor: any
+  actor: any,
+  fileExt?: string
 ): Promise<{
   totalRows: number;
   validCount: number;
   invalidCount: number;
   rows: ValidatedBulkUserRow[];
 }> {
-  let workbook: XLSX.WorkBook;
-  try {
-    workbook = XLSX.read(buffer, { type: 'buffer', raw: false });
-  } catch {
-    throw new BulkImportError(400, 'Unable to read spreadsheet file. Please upload a valid .xls, .xlsx, or .csv file.');
+  const normalizedExt = (fileExt || '').toLowerCase();
+  if (normalizedExt === '.xls' || isLegacyXlsBuffer(buffer)) {
+    throw new BulkImportError(
+      400,
+      'Legacy .xls format is not supported for security reasons. Please save the file as .xlsx or .csv and re-upload.'
+    );
   }
 
-  const firstSheetName = workbook.SheetNames[0];
-  if (!firstSheetName) {
+  const workbook = new ExcelJS.Workbook();
+  try {
+    if (normalizedExt === '.csv' || (!normalizedExt && !isZipXlsxBuffer(buffer))) {
+      await workbook.csv.read(Readable.from(buffer));
+    } else {
+      await workbook.xlsx.load(buffer as any);
+    }
+  } catch {
+    throw new BulkImportError(400, 'Unable to read spreadsheet file. Please upload a valid .xlsx or .csv file.');
+  }
+
+  const sheet = workbook.worksheets[0];
+  if (!sheet) {
     throw new BulkImportError(400, 'Uploaded spreadsheet contains no worksheets.');
   }
 
-  const sheet = workbook.Sheets[firstSheetName];
-  const rawMatrix = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '', raw: false });
-
-  if (!rawMatrix || rawMatrix.length === 0) {
+  if (sheet.rowCount === 0) {
     throw new BulkImportError(400, 'Uploaded spreadsheet is empty.');
   }
 
-  const headerRow = rawMatrix[0].map((h: unknown) => String(h ?? '').trim().toLowerCase());
+  const headerExcelRow = sheet.getRow(1);
+  const headerValues: string[] = [];
+  const maxHeaderCol = Math.max(headerExcelRow.cellCount, headerExcelRow.actualCellCount, 1);
+  for (let c = 1; c <= maxHeaderCol; c++) {
+    headerValues.push(extractExcelJsCellString(headerExcelRow.getCell(c).value).toLowerCase());
+  }
+
+  if (headerValues.every((h) => h === '')) {
+    throw new BulkImportError(400, 'Uploaded spreadsheet is empty.');
+  }
+
+  // 1-based column indices in ExcelJS
   const colIndex = {
-    name: headerRow.indexOf('name'),
-    email: headerRow.indexOf('email'),
-    phone: headerRow.indexOf('phone'),
-    role: headerRow.indexOf('role'),
-    department: headerRow.indexOf('department'),
-    managerEmail: headerRow.findIndex((h) => h === 'manageremail' || h === 'manager_email' || h === 'manager email'),
+    name: headerValues.indexOf('name') + 1,
+    email: headerValues.indexOf('email') + 1,
+    phone: headerValues.indexOf('phone') + 1,
+    role: headerValues.indexOf('role') + 1,
+    department: headerValues.indexOf('department') + 1,
+    managerEmail:
+      headerValues.findIndex((h) => h === 'manageremail' || h === 'manager_email' || h === 'manager email') + 1,
   };
 
   const missingHeaders: string[] = [];
-  if (colIndex.name === -1) missingHeaders.push('name');
-  if (colIndex.email === -1) missingHeaders.push('email');
-  if (colIndex.phone === -1) missingHeaders.push('phone');
-  if (colIndex.role === -1) missingHeaders.push('role');
+  if (colIndex.name === 0) missingHeaders.push('name');
+  if (colIndex.email === 0) missingHeaders.push('email');
+  if (colIndex.phone === 0) missingHeaders.push('phone');
+  if (colIndex.role === 0) missingHeaders.push('role');
 
   if (missingHeaders.length > 0) {
     throw new BulkImportError(
@@ -119,21 +172,23 @@ export async function parseAndValidateBulkUsers(
     normalizedManagerEmail: string;
   }> = [];
 
-  for (let r = 1; r < rawMatrix.length; r++) {
-    const rowArr = rawMatrix[r] || [];
-    const name = colIndex.name >= 0 ? String(rowArr[colIndex.name] ?? '').trim() : '';
-    const rawEmail = colIndex.email >= 0 ? String(rowArr[colIndex.email] ?? '').trim() : '';
-    const rawPhone = colIndex.phone >= 0 ? formatCellAsString(sheet, r, colIndex.phone, rowArr[colIndex.phone]) : '';
-    const rawRole = colIndex.role >= 0 ? String(rowArr[colIndex.role] ?? '').trim() : '';
-    const rawDept = colIndex.department >= 0 ? String(rowArr[colIndex.department] ?? '').trim() : '';
-    const rawManagerEmail = colIndex.managerEmail >= 0 ? String(rowArr[colIndex.managerEmail] ?? '').trim() : '';
+  sheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    if (rowNumber === 1) return;
+
+    const name = colIndex.name > 0 ? extractExcelJsCellString(row.getCell(colIndex.name).value) : '';
+    const rawEmail = colIndex.email > 0 ? extractExcelJsCellString(row.getCell(colIndex.email).value) : '';
+    const rawPhone = colIndex.phone > 0 ? extractExcelJsCellString(row.getCell(colIndex.phone).value) : '';
+    const rawRole = colIndex.role > 0 ? extractExcelJsCellString(row.getCell(colIndex.role).value) : '';
+    const rawDept = colIndex.department > 0 ? extractExcelJsCellString(row.getCell(colIndex.department).value) : '';
+    const rawManagerEmail =
+      colIndex.managerEmail > 0 ? extractExcelJsCellString(row.getCell(colIndex.managerEmail).value) : '';
 
     if (!name && !rawEmail && !rawPhone && !rawRole && !rawDept && !rawManagerEmail) {
-      continue;
+      return;
     }
 
     parsedRows.push({
-      rowNumber: r + 1,
+      rowNumber,
       name,
       rawEmail,
       normalizedEmail: rawEmail ? normalizeEmail(rawEmail) : '',
@@ -144,7 +199,7 @@ export async function parseAndValidateBulkUsers(
       rawManagerEmail,
       normalizedManagerEmail: rawManagerEmail ? normalizeEmail(rawManagerEmail) : '',
     });
-  }
+  });
 
   if (parsedRows.length === 0) {
     throw new BulkImportError(400, 'Uploaded spreadsheet has 0 data rows.');

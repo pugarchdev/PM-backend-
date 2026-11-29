@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
 import multer from 'multer';
 import path from 'path';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { prisma } from '../../lib/prisma.js';
 import {
   AuthRequest,
@@ -31,14 +31,38 @@ import {
   MAX_BULK_IMPORT_FILE_BYTES,
   parseAndValidateBulkUsers,
 } from '../utils/bulkUserImport.js';
+import { inviteBulkLimiter } from '../utils/rateLimiters.js';
 
 const router = Router();
+
+function sanitizeSpreadsheetCell(val: string): string {
+  const str = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+function sanitizeUser<T extends Record<string, any>>(user: T): Omit<
+  T,
+  'password' | 'resetToken' | 'resetTokenExpiry' | 'verificationCode' | 'verificationExpiry'
+> {
+  const {
+    password: _password,
+    resetToken: _resetToken,
+    resetTokenExpiry: _resetTokenExpiry,
+    verificationCode: _verificationCode,
+    verificationExpiry: _verificationExpiry,
+    ...safeUser
+  } = user;
+  return safeUser;
+}
 
 const bulkUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_BULK_IMPORT_FILE_BYTES },
 });
-const ALLOWED_BULK_EXTENSIONS = new Set(['.xls', '.xlsx', '.csv']);
+const ALLOWED_BULK_EXTENSIONS = new Set(['.xlsx', '.csv']);
 
 /**
  * GET /api/users/summary
@@ -200,6 +224,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
       where,
       select: selectProjection,
       orderBy: [{ role: 'asc' }, { name: 'asc' }],
+      take: 500,
     });
 
     const formattedUsers = users.map(formatUser);
@@ -368,6 +393,7 @@ router.get('/management', requireAuth, requirePermission('add_user'), async (req
       where,
       select: selectProjection,
       orderBy: isDeletedView ? [{ deletedAt: 'desc' }] : [{ isSignupCompleted: 'asc' }, { name: 'asc' }],
+      take: 500,
     });
 
     res.setHeader('X-Total-Count', String(users.length));
@@ -546,24 +572,30 @@ router.get('/bulk-template', requireAuth, requirePermission('add_user'), async (
         (isUnrestrictedUser(req.user) || !r.bypassPermissions)
     );
 
-    const exampleRoleName = assignableRoles[assignableRoles.length - 1]?.name || assignableRoles[0]?.name || 'Employee';
+    const exampleRoleName = sanitizeSpreadsheetCell(
+      assignableRoles[assignableRoles.length - 1]?.name || assignableRoles[0]?.name || 'Employee'
+    );
 
-    const wb = XLSX.utils.book_new();
-    const usersSheetData = [
-      ['name', 'email', 'phone', 'role', 'department', 'managerEmail'],
-      ['Example User (replace or delete)', 'example.user@company.com', '9876543210', exampleRoleName, 'Operations', ''],
-    ];
-    const usersSheet = XLSX.utils.aoa_to_sheet(usersSheetData);
-    XLSX.utils.book_append_sheet(wb, usersSheet, 'Users');
+    const wb = new ExcelJS.Workbook();
+    const usersSheet = wb.addWorksheet('Users');
+    usersSheet.addRow(['name', 'email', 'phone', 'role', 'department', 'managerEmail']);
+    usersSheet.addRow([
+      'Example User (replace or delete)',
+      'example.user@company.com',
+      '9876543210',
+      exampleRoleName,
+      'Operations',
+      '',
+    ]);
 
-    const rolesSheetData = [
-      ['role', 'rank'],
-      ...assignableRoles.map((r) => [r.name, r.rank]),
-    ];
-    const rolesSheet = XLSX.utils.aoa_to_sheet(rolesSheetData);
-    XLSX.utils.book_append_sheet(wb, rolesSheet, 'Assignable Roles');
+    const rolesSheet = wb.addWorksheet('Assignable Roles');
+    rolesSheet.addRow(['role', 'rank']);
+    for (const r of assignableRoles) {
+      rolesSheet.addRow([sanitizeSpreadsheetCell(r.name), r.rank]);
+    }
 
-    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    const rawBuffer = await wb.xlsx.writeBuffer();
+    const buffer = Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer);
 
     res.setHeader(
       'Content-Type',
@@ -582,9 +614,9 @@ router.get('/bulk-template', requireAuth, requirePermission('add_user'), async (
 
 /**
  * POST /api/users/bulk-pre-register
- * Parses and validates .xls/.xlsx/.csv spreadsheet, supports dryRun preview and batched invite emails.
+ * Parses and validates .xlsx/.csv spreadsheet, supports dryRun preview and batched invite emails.
  */
-router.post('/bulk-pre-register', requireAuth, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
+router.post('/bulk-pre-register', requireAuth, inviteBulkLimiter, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
   try {
     await new Promise<void>((resolve, reject) => {
       bulkUpload.single('file')(req, res, (err: any) => {
@@ -598,9 +630,14 @@ router.post('/bulk-pre-register', requireAuth, requirePermission('add_user'), as
     }
 
     const ext = path.extname(req.file.originalname || '').toLowerCase();
+    if (ext === '.xls') {
+      return res.status(400).json({
+        error: 'Legacy .xls format is not supported for security reasons. Please save the file as .xlsx or .csv and re-upload.',
+      });
+    }
     if (!ALLOWED_BULK_EXTENSIONS.has(ext)) {
       return res.status(400).json({
-        error: 'Invalid file format. Only .xls, .xlsx, and .csv files are supported.',
+        error: 'Invalid file format. Only .xlsx and .csv files are supported.',
       });
     }
 
@@ -614,7 +651,7 @@ router.post('/bulk-pre-register', requireAuth, requirePermission('add_user'), as
       req.query?.sendEmails === 'true';
     const portalUrl = resolvePortalUrl(req, req.body?.portalUrl);
 
-    const parsed = await parseAndValidateBulkUsers(req.file.buffer, req.user!);
+    const parsed = await parseAndValidateBulkUsers(req.file.buffer, req.user!, ext);
 
     if (dryRun) {
       return res.status(200).json({
@@ -780,7 +817,7 @@ router.post('/bulk-pre-register', requireAuth, requirePermission('add_user'), as
  * POST /api/users/:id/resend-invite
  * Resends the pre-registration activation email to a pending user.
  */
-router.post('/:id/resend-invite', requireAuth, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
+router.post('/:id/resend-invite', requireAuth, inviteBulkLimiter, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
   try {
     const targetUser = await prisma.user.findUnique({
       where: { id: req.params.id },
@@ -848,19 +885,30 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
     }
 
     if ((targetUser as any).deletedAt !== null && (targetUser as any).deletedAt !== undefined) {
-      return res.status(400).json({ error: 'Cannot change role for a deleted user.' });
+      return res.status(400).json({ error: 'Cannot modify reporting manager for a deleted user.' });
     }
 
-    if ((targetUser as any).deletedAt !== null && (targetUser as any).deletedAt !== undefined) {
-      return res.status(400).json({ error: 'Cannot modify reporting manager for a deleted user.' });
+    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
+    const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
+    if (
+      !canManageTargetRank(req.user!, targetRank) ||
+      (!isUnrestrictedUser(req.user) && (targetBypass || targetUser.roleDefinition?.isExecutive))
+    ) {
+      return res.status(403).json({
+        error: 'Forbidden: Insufficient hierarchy privileges to modify this user’s reporting manager.',
+      });
     }
 
     if (managerId === null || managerId === '') {
       const updated = await prisma.user.update({
         where: { id: targetUserId },
         data: { managerId: null },
+        include: {
+          manager: { select: { id: true, name: true, role: true } },
+          roleDefinition: true,
+        },
       });
-      return res.json({ message: 'Reporting manager removed.', user: updated });
+      return res.json({ message: 'Reporting manager removed.', user: sanitizeUser(updated) });
     }
 
     if (managerId === targetUserId) {
@@ -880,8 +928,7 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
       return res.status(400).json({ error: 'Cannot assign a deleted user as reporting manager.' });
     }
 
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
-    const mgrRank = managerUser.roleDefinition?.rank ?? (managerUser.role === 'CEO' || managerUser.role === 'HR' ? 1 : managerUser.role === 'CTO' ? 2 : 3);
+    const mgrRank = managerUser.roleDefinition?.rank ?? (managerUser.role === 'Intern' ? 4 : managerUser.role === 'Employee' ? 3 : 2);
     if (mgrRank >= targetRank) {
       return res.status(400).json({
         error: 'Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned.',
@@ -912,7 +959,7 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
       },
     });
 
-    res.json({ message: 'Reporting manager updated successfully.', user: updated });
+    res.json({ message: 'Reporting manager updated successfully.', user: sanitizeUser(updated) });
   } catch (error: any) {
     console.error('Failed to update reporting manager:', error);
     res.status(500).json({ error: 'Failed to update reporting manager' });
@@ -931,14 +978,30 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
 
     const targetUser = await prisma.user.findUnique({
       where: { id: targetUserId },
+      include: { roleDefinition: true },
     });
 
     if (!targetUser) {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    if (targetUser.id === req.user!.id) {
+      return res.status(403).json({ error: 'Forbidden: You cannot modify your own role.' });
+    }
+
     if ((targetUser as any).deletedAt !== null && (targetUser as any).deletedAt !== undefined) {
       return res.status(400).json({ error: 'Cannot change role for a deleted user.' });
+    }
+
+    const targetCurrentRank =
+      targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
+    const callerUnrestricted = isUnrestrictedUser(req.user);
+
+    if (
+      !canManageTargetRank(req.user!, targetCurrentRank) ||
+      (!callerUnrestricted && (targetUser.roleDefinition?.bypassPermissions || targetUser.roleDefinition?.isExecutive))
+    ) {
+      return res.status(403).json({ error: 'Forbidden: Insufficient hierarchy privileges to modify this user’s role.' });
     }
 
     let targetRole = null;
@@ -950,6 +1013,14 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
 
     if (!targetRole) {
       return res.status(400).json({ error: 'Valid role definition is required.' });
+    }
+
+    if (!canManageTargetRank(req.user!, targetRole.rank)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot assign a role at or above your own hierarchy rank.' });
+    }
+
+    if (!callerUnrestricted && (targetRole.bypassPermissions || targetRole.isExecutive)) {
+      return res.status(403).json({ error: 'Forbidden: Only unrestricted administrators can assign executive or permission-bypass roles.' });
     }
 
     const updated = await prisma.user.update({
@@ -964,11 +1035,14 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
       },
     });
 
+    invalidateAuthUserCache(updated.id);
+    clearUserHierarchyCache(updated.id);
+
     if (targetRole.autoAddToProjects === true) {
       await addUserToAllExistingProjects(updated.id);
     }
 
-    res.json({ message: `Role updated to "${targetRole.name}".`, user: updated });
+    res.json({ message: `Role updated to "${targetRole.name}".`, user: sanitizeUser(updated) });
   } catch (error: any) {
     console.error('Failed to update user role:', error);
     res.status(500).json({ error: 'Failed to update user role' });
@@ -1400,7 +1474,7 @@ router.patch('/:id/restore', requireAuth, requireCanManageUsers, async (req: Aut
 
     res.json({
       message: 'User restored successfully',
-      user: updatedUser,
+      user: sanitizeUser(updatedUser),
     });
   } catch (error: any) {
     console.error('Failed to restore user:', error);

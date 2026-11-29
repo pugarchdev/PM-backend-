@@ -1,4 +1,15 @@
 import nodemailer, { Transporter } from 'nodemailer';
+import { getDefaultPortalUrl, isAllowedOrigin } from '../utils/origins.js';
+
+function escapeHtml(val: string | undefined | null): string {
+  if (!val) return '';
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export interface SendVerificationEmailParams {
   to: string;
@@ -354,39 +365,34 @@ export interface SendPreRegistrationEmailParams {
  * - In production environments (Vercel / production server), falls back to the live portal URL.
  */
 export function resolvePortalUrl(req?: any, bodyPortalUrl?: string): string {
-  // 1. Explicitly provided from browser client window.location.origin
-  if (bodyPortalUrl && typeof bodyPortalUrl === 'string' && bodyPortalUrl.startsWith('http')) {
-    return bodyPortalUrl.trim().replace(/\/+$/, '');
+  const candidates: Array<string | undefined> = [];
+
+  if (bodyPortalUrl && typeof bodyPortalUrl === 'string') {
+    candidates.push(bodyPortalUrl);
   }
 
-  // 2. Request Origin header
   const origin = req?.get?.('origin') || req?.headers?.origin;
-  if (origin && typeof origin === 'string' && origin.startsWith('http') && !origin.includes('null')) {
-    return origin.trim().replace(/\/+$/, '');
+  if (origin && typeof origin === 'string') {
+    candidates.push(origin);
   }
 
-  // 3. Request Referer header (parse origin from referer)
   const referer = req?.get?.('referer') || req?.headers?.referer;
-  if (referer && typeof referer === 'string' && referer.startsWith('http')) {
+  if (referer && typeof referer === 'string') {
+    candidates.push(referer);
+  }
+
+  for (const raw of candidates) {
     try {
-      const url = new URL(referer);
-      return url.origin;
-    } catch {}
+      const parsed = new URL(raw.trim());
+      if (isAllowedOrigin(parsed.origin)) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed candidate URLs
+    }
   }
 
-  // 4. In production, check APP_URL / FRONTEND_URL if not localhost
-  const envAppUrl = (process.env.APP_URL || process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
-  if (envAppUrl && !envAppUrl.includes('localhost') && !envAppUrl.includes('127.0.0.1')) {
-    return envAppUrl;
-  }
-
-  // 5. If running in production or on Vercel, default to live production link
-  if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
-    return 'https://pm-frontend-rouge.vercel.app';
-  }
-
-  // 6. Local development fallback
-  return envAppUrl || 'http://localhost:3000';
+  return getDefaultPortalUrl();
 }
 
 /**
@@ -402,6 +408,11 @@ export async function sendPreRegistrationEmail(
 
   const baseUrl = resolvePortalUrl(undefined, portalUrl);
   const signupLink = `${baseUrl}/signup?email=${encodeURIComponent(to)}&phone=${encodeURIComponent(phone)}`;
+  const safeSignupLink = escapeHtml(signupLink);
+  const safeRole = escapeHtml(role || 'Employee');
+  const safeDepartment = escapeHtml(department || 'Operations');
+  const safeTo = escapeHtml(to);
+  const safePhone = escapeHtml(phone);
 
   const subject = `Welcome to PugArch — You have been registered on the workspace portal`;
 
@@ -470,26 +481,26 @@ Enterprise Architecture & Access Control
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size: 13px; line-height: 22px;">
                   <tr>
                     <td style="color: #8F867A; width: 140px; padding: 4px 0;">Assigned Role:</td>
-                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${role || 'Employee'}</td>
+                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${safeRole}</td>
                   </tr>
                   <tr>
                     <td style="color: #8F867A; padding: 4px 0;">Department:</td>
-                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${department || 'Operations'}</td>
+                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${safeDepartment}</td>
                   </tr>
                   <tr>
                     <td style="color: #8F867A; padding: 4px 0;">Registered Email:</td>
-                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${to}</td>
+                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${safeTo}</td>
                   </tr>
                   <tr>
                     <td style="color: #8F867A; padding: 4px 0;">Registered Phone:</td>
-                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${phone}</td>
+                    <td style="color: #231E1B; font-weight: 600; padding: 4px 0;">${safePhone}</td>
                   </tr>
                 </table>
               </div>
 
               <!-- CTA Button -->
               <div style="text-align: center; margin: 32px 0 24px 0;">
-                <a href="${signupLink}" target="_blank" style="display: inline-block; background-color: #C85A32; color: #FFFFFF; font-size: 14px; font-weight: 600; text-decoration: none; padding: 14px 32px; border-radius: 12px; box-shadow: 0 4px 12px rgba(200, 90, 50, 0.25);">
+                <a href="${safeSignupLink}" target="_blank" style="display: inline-block; background-color: #C85A32; color: #FFFFFF; font-size: 14px; font-weight: 600; text-decoration: none; padding: 14px 32px; border-radius: 12px; box-shadow: 0 4px 12px rgba(200, 90, 50, 0.25);">
                   Activate Account &amp; Set Password &rarr;
                 </a>
               </div>
@@ -499,7 +510,7 @@ Enterprise Architecture & Access Control
               </div>
 
               <p style="font-size: 11px; line-height: 16px; color: #A49C90; margin: 24px 0 0 0; word-break: break-all;">
-                Direct Link: <a href="${signupLink}" style="color: #C85A32; text-decoration: underline;">${signupLink}</a>
+                Direct Link: <a href="${safeSignupLink}" style="color: #C85A32; text-decoration: underline;">${safeSignupLink}</a>
               </p>
             </td>
           </tr>

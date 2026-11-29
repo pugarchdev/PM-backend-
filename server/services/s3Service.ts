@@ -73,10 +73,83 @@ const s3Client = hasAwsCredentials
     })
   : null;
 
-export function validateFileType(fileName: string, mimeType: string): { valid: boolean; error?: string; extension: string } {
+const CANONICAL_MIME_BY_EXT: Record<string, string> = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  dwg: 'application/acad',
+};
+
+function matchesMagicBytes(ext: string, buffer: Buffer): boolean {
+  if (!buffer || buffer.length < 4) return false;
+
+  switch (ext) {
+    case 'pdf':
+      return (
+        buffer.length >= 5 &&
+        buffer[0] === 0x25 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x44 &&
+        buffer[3] === 0x46 &&
+        buffer[4] === 0x2d
+      );
+    case 'png':
+      return (
+        buffer.length >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47 &&
+        buffer[4] === 0x0d &&
+        buffer[5] === 0x0a &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0x0a
+      );
+    case 'jpg':
+    case 'jpeg':
+      return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    case 'docx':
+    case 'xlsx':
+      return buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
+    case 'dwg':
+      return buffer[0] === 0x41 && buffer[1] === 0x43 && buffer[2] === 0x31 && buffer[3] === 0x30;
+    default:
+      return false;
+  }
+}
+
+export function resolveSafeLocalPath(key: string): string {
+  if (!key || typeof key !== 'string' || key.includes('\0')) {
+    throw new Error('Invalid storage key');
+  }
+  const normalizedKey = key.replace(/\\/g, '/');
+  const segments = normalizedKey.split('/');
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error('Invalid storage key: path traversal detected');
+  }
+  const baseDir = path.resolve(LOCAL_S3_DIR);
+  const resolved = path.resolve(baseDir, key);
+  if (resolved !== baseDir && !resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid storage key: path escapes local storage root');
+  }
+  return resolved;
+}
+
+export function validateFileType(
+  fileName: string,
+  buffer?: Buffer
+): { valid: boolean; error?: string; extension: string; canonicalMimeType: string } {
   const parts = fileName.split('.');
   if (parts.length < 2) {
-    return { valid: false, error: 'File must have a valid extension (.pdf, .xlsx, .docx, .dwg, .png, .jpg)', extension: '' };
+    return {
+      valid: false,
+      error: 'File must have a valid extension (.pdf, .xlsx, .docx, .dwg, .png, .jpg)',
+      extension: '',
+      canonicalMimeType: 'application/octet-stream',
+    };
   }
   const ext = parts[parts.length - 1].toLowerCase();
 
@@ -85,10 +158,24 @@ export function validateFileType(fileName: string, mimeType: string): { valid: b
       valid: false,
       error: `File extension .${ext} is not allowed. Allowed types: PDF, XLSX, DOCX, DWG, PNG, JPG.`,
       extension: ext,
+      canonicalMimeType: 'application/octet-stream',
     };
   }
 
-  return { valid: true, extension: ext.toUpperCase() };
+  if (!buffer || !matchesMagicBytes(ext, buffer)) {
+    return {
+      valid: false,
+      error: `File contents do not match the .${ext} file signature.`,
+      extension: ext,
+      canonicalMimeType: 'application/octet-stream',
+    };
+  }
+
+  return {
+    valid: true,
+    extension: ext.toUpperCase(),
+    canonicalMimeType: CANONICAL_MIME_BY_EXT[ext] || 'application/octet-stream',
+  };
 }
 
 /**
@@ -144,7 +231,7 @@ export async function uploadToS3(params: {
   }
 
   // Option C: Local filesystem fallback
-  const destPath = path.join(LOCAL_S3_DIR, params.key);
+  const destPath = resolveSafeLocalPath(params.key);
   const destDir = path.dirname(destPath);
   if (!fs.existsSync(destDir)) {
     fs.mkdirSync(destDir, { recursive: true });
@@ -191,7 +278,7 @@ export async function getFromS3(key: string): Promise<{ buffer: Buffer; contentT
   }
 
   // Read from local storage fallback
-  const filePath = path.join(LOCAL_S3_DIR, key);
+  const filePath = resolveSafeLocalPath(key);
   if (!fs.existsSync(filePath)) {
     throw new Error('File not found in storage');
   }
@@ -268,7 +355,7 @@ export async function deleteFromS3(key: string): Promise<boolean> {
 
     // Option C: Local filesystem
     if (!key.startsWith('http://') && !key.startsWith('https://')) {
-      const filePath = path.join(LOCAL_S3_DIR, key);
+      const filePath = resolveSafeLocalPath(key);
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }

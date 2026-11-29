@@ -39,20 +39,84 @@ import {
   sendPreRegistrationEmail,
   resolvePortalUrl,
 } from "../services/emailService.js";
+import {
+  LEGACY_SESSION_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  SESSION_MAX_AGE_SECONDS,
+  signSessionToken,
+} from "../utils/sessionToken.js";
+import { authLoginLimiter, otpResetLimiter } from "../utils/rateLimiters.js";
 
 const router = Router();
+
+function getCookieFlags() {
+  const isProd = process.env.NODE_ENV === "production" || !!process.env.VERCEL;
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: (isProd ? "none" : "lax") as "none" | "lax",
+    path: "/",
+  };
+}
+
+function setSessionCookie(res: Response, token: string) {
+  const flags = getCookieFlags();
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    ...flags,
+    maxAge: SESSION_MAX_AGE_SECONDS * 1000,
+  });
+  // Clear legacy unsigned cookie if present
+  res.clearCookie(LEGACY_SESSION_COOKIE_NAME, flags);
+}
+
+function clearSessionCookies(res: Response) {
+  const flags = getCookieFlags();
+  res.clearCookie(SESSION_COOKIE_NAME, flags);
+  res.clearCookie(LEGACY_SESSION_COOKIE_NAME, flags);
+}
+
+const OTP_COOLDOWN_MS = RESEND_COOLDOWN_SECONDS * 1000;
+const otpCooldownMap = new Map<string, number>();
+
+function checkInMemoryOtpCooldown(key: string): { allowed: boolean; remainingSeconds: number } {
+  const now = Date.now();
+  const expiresAt = otpCooldownMap.get(key);
+  if (expiresAt && expiresAt > now) {
+    return {
+      allowed: false,
+      remainingSeconds: Math.max(1, Math.ceil((expiresAt - now) / 1000)),
+    };
+  }
+  return { allowed: true, remainingSeconds: 0 };
+}
+
+function recordInMemoryOtpCooldown(key: string) {
+  otpCooldownMap.set(key, Date.now() + OTP_COOLDOWN_MS);
+  if (otpCooldownMap.size > 5000) {
+    const now = Date.now();
+    for (const [k, exp] of otpCooldownMap.entries()) {
+      if (exp <= now) otpCooldownMap.delete(k);
+    }
+  }
+}
 
 // GET /api/auth/me — Retrieve authenticated user profile and directory
 router.get("/me", async (req: AuthRequest, res: Response) => {
   try {
-    // Only return users who have completed signup in the directory
+    if (!req.user) {
+      return res.status(401).json({ error: "Not authenticated" });
+    }
+
+    // Only return active users who have completed signup in the directory
     const allUsers = await (prisma.user as any).findMany({
-      where: { isSignupCompleted: true },
+      where: {
+        isSignupCompleted: true,
+        deletedAt: null,
+      },
       select: {
         id: true,
         name: true,
         email: true,
-        phone: true,
         role: true,
         department: true,
         avatarUrl: true,
@@ -60,10 +124,8 @@ router.get("/me", async (req: AuthRequest, res: Response) => {
       orderBy: { name: "asc" },
     });
 
-    const currentUser = req.user || null;
-
     res.json({
-      currentUser,
+      currentUser: req.user,
       directory: allUsers,
     });
   } catch (error: any) {
@@ -73,9 +135,14 @@ router.get("/me", async (req: AuthRequest, res: Response) => {
 });
 
 // POST /api/auth/login — Authenticate user via Email or Mobile Phone and Password
-router.post("/login", async (req: AuthRequest, res: Response) => {
+router.post("/login", authLoginLimiter, async (req: AuthRequest, res: Response) => {
   try {
-    const { identifier, email, phone, userId, password } = req.body;
+    const { identifier, email, phone, password } = req.body || {};
+
+    if (typeof password !== "string" || password.length === 0) {
+      return res.status(401).json({ error: "Invalid credentials." });
+    }
+
     let user = null;
 
     if (identifier && typeof identifier === "string") {
@@ -87,83 +154,40 @@ router.post("/login", async (req: AuthRequest, res: Response) => {
           where: { phone: parsed.value },
         });
       }
-    } else if (email) {
+    } else if (email && typeof email === "string") {
       user = await prisma.user.findUnique({
-        where: { email: normalizeEmail(String(email)) },
+        where: { email: normalizeEmail(email) },
       });
-    } else if (phone) {
+    } else if (phone && typeof phone === "string") {
       user = await (prisma.user as any).findUnique({
-        where: { phone: normalizePhone(String(phone)) },
+        where: { phone: normalizePhone(phone) },
       });
-    } else if (userId) {
-      user = await prisma.user.findUnique({ where: { id: userId } });
     }
 
-    if (!user) {
-      return res
-        .status(401)
-        .json({ error: "Invalid credentials. User not found." });
+    const storedHash = user ? (user as any).password : null;
+    if (!user || !storedHash || typeof storedHash !== "string") {
+      return res.status(401).json({ error: "Invalid credentials." });
     }
 
-    if ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined) {
+    const isValid = verifyPassword(password, storedHash);
+    if (!isValid) {
+      return res.status(401).json({ error: "Invalid credentials." });
+    }
+
+    if (
+      ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined) ||
+      !(user as any).isSignupCompleted
+    ) {
       return res.status(403).json({
-        error: "This account has been deactivated. Contact your administrator.",
+        error: "Account is not active. Please complete signup or contact your administrator.",
       });
     }
 
-    // Block login if signup has not been completed
-    if (!(user as any).isSignupCompleted) {
-      return res.status(403).json({
-        error:
-          "Your account registration has not been completed. Please complete signup first before signing in.",
-      });
-    }
-
-    // Verify Password
-    const submittedPassword =
-      typeof password === "string" ? password.trim() : "";
-    const storedHash = (user as any).password;
-
-    if (storedHash) {
-      const isValid = verifyPassword(submittedPassword, storedHash);
-      if (!isValid) {
-        return res
-          .status(401)
-          .json({
-            error:
-              "Invalid credentials. Password is incorrect. Please check your password and try again.",
-          });
-      }
-    } else if (password !== undefined) {
-      // Legacy / newly seeded account with uninitialized password
-      const isDefault =
-        submittedPassword === "PugArch@2026" ||
-        submittedPassword === "Password123!";
-      if (!isDefault) {
-        return res.status(401).json({
-          error:
-            "Invalid credentials. Password is incorrect. Please check your password and try again.",
-        });
-      }
-      // Auto-set the password hash so subsequent logins are strictly cryptographic
-      const newHash = hashPassword(submittedPassword);
-      await (prisma.user as any).update({
-        where: { id: user.id },
-        data: { password: newHash },
-      });
-    }
-
-    const isProd =
-      process.env.NODE_ENV === "production" || !!process.env.VERCEL;
-    const sameSite = isProd ? "None" : "Lax";
-    const secureFlag = isProd ? " Secure;" : "";
-
-    res.setHeader(
-      "Set-Cookie",
-      `ff_user_id=${encodeURIComponent(user.id)}; Path=/; HttpOnly; SameSite=${sameSite};${secureFlag} Max-Age=2592000`,
-    );
+    const token = signSessionToken(user.id);
+    setSessionCookie(res, token);
 
     res.json({
+      token,
       user: {
         id: user.id,
         name: user.name,
@@ -321,7 +345,16 @@ const handleSendOrResendVerificationOtp = async (
       });
     }
 
-    // Requirement 5: Apply a 60-second cooldown
+    // Requirement 5: Apply a 60-second cooldown (in-memory + DB)
+    const memCooldownKey = `verify:${user.id}`;
+    const memCooldown = checkInMemoryOtpCooldown(memCooldownKey);
+    if (!memCooldown.allowed) {
+      return res.status(429).json({
+        error: `Please wait ${memCooldown.remainingSeconds} second${memCooldown.remainingSeconds === 1 ? "" : "s"} before requesting a new verification code.`,
+        remainingSeconds: memCooldown.remainingSeconds,
+      });
+    }
+
     const cooldown = checkResendCooldown(previousChallenge);
     if (!cooldown.allowed) {
       return res.status(429).json({
@@ -386,7 +419,7 @@ const handleSendOrResendVerificationOtp = async (
       });
     }
 
-    const isDev = process.env.NODE_ENV !== "production";
+    recordInMemoryOtpCooldown(`verify:${user.id}`);
 
     return res.status(200).json({
       success: true,
@@ -394,7 +427,6 @@ const handleSendOrResendVerificationOtp = async (
         ? "A new 6-digit verification code has been dispatched to your registered email address."
         : "A 6-digit verification code has been dispatched to your registered email address.",
       cooldownSeconds: RESEND_COOLDOWN_SECONDS,
-      ...(isDev ? { devCode: code } : {}),
     });
   } catch (error: any) {
     console.error("Error generating verification code:", error);
@@ -763,19 +795,12 @@ const handleRegister = async (req: AuthRequest, res: Response) => {
       });
     });
 
-    const isProd =
-      process.env.NODE_ENV === "production" || !!process.env.VERCEL;
-    const sameSite = isProd ? "None" : "Lax";
-    const secureFlag = isProd ? " Secure;" : "";
-
-    // Establish session cookie immediately
-    res.setHeader(
-      "Set-Cookie",
-      `ff_user_id=${encodeURIComponent(updatedUser.id)}; Path=/; HttpOnly; SameSite=${sameSite};${secureFlag} Max-Age=2592000`,
-    );
+    const token = signSessionToken(updatedUser.id);
+    setSessionCookie(res, token);
 
     return res.status(200).json({
       message: "Account signup completed successfully.",
+      token,
       user: {
         id: updatedUser.id,
         name: updatedUser.name,
@@ -797,18 +822,18 @@ const handleRegister = async (req: AuthRequest, res: Response) => {
 // ROUTE REGISTRATIONS
 // -------------------------------------------------------------
 // Send OTP endpoints
-router.post("/register/send-code", (req, res) =>
+router.post("/register/send-code", otpResetLimiter, (req, res) =>
   handleSendOrResendVerificationOtp(req, res, { isResend: false }),
 );
-router.post("/otp/send", (req, res) =>
+router.post("/otp/send", otpResetLimiter, (req, res) =>
   handleSendOrResendVerificationOtp(req, res, { isResend: false }),
 );
 
 // Resend OTP endpoints
-router.post("/register/resend-code", (req, res) =>
+router.post("/register/resend-code", otpResetLimiter, (req, res) =>
   handleSendOrResendVerificationOtp(req, res, { isResend: true }),
 );
-router.post("/otp/resend", (req, res) =>
+router.post("/otp/resend", otpResetLimiter, (req, res) =>
   handleSendOrResendVerificationOtp(req, res, { isResend: true }),
 );
 
@@ -846,9 +871,9 @@ router.post("/register", handleRegister);
 router.post("/signup", handleRegister);
 
 // POST /api/auth/forgot-password — Request password reset code via Email or Mobile
-router.post("/forgot-password", async (req: AuthRequest, res: Response) => {
+router.post("/forgot-password", otpResetLimiter, async (req: AuthRequest, res: Response) => {
   try {
-    const { identifier } = req.body;
+    const { identifier } = req.body || {};
     if (!identifier || typeof identifier !== "string") {
       return res
         .status(400)
@@ -856,6 +881,15 @@ router.post("/forgot-password", async (req: AuthRequest, res: Response) => {
     }
 
     const parsed = parseIdentifier(identifier);
+    const cooldownKey = `reset:${parsed.type}:${parsed.value}`;
+    const cooldown = checkInMemoryOtpCooldown(cooldownKey);
+    if (!cooldown.allowed) {
+      return res.status(429).json({
+        error: `Please wait ${cooldown.remainingSeconds} second${cooldown.remainingSeconds === 1 ? "" : "s"} before requesting a new recovery code.`,
+        remainingSeconds: cooldown.remainingSeconds,
+      });
+    }
+
     let user = null;
 
     if (parsed.type === "email") {
@@ -866,14 +900,13 @@ router.post("/forgot-password", async (req: AuthRequest, res: Response) => {
       });
     }
 
-    if (user && (user as any).deletedAt !== null && (user as any).deletedAt !== undefined) {
-      return res.status(403).json({
-        error: "This account has been deactivated. Contact your administrator.",
-      });
-    }
-
-    // Prevent account enumeration: return uniform success message even if account not found
-    if (!user || !(user as any).isSignupCompleted) {
+    // Prevent account enumeration: return uniform success message if account not found, deleted, or incomplete
+    if (
+      !user ||
+      !(user as any).isSignupCompleted ||
+      ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined)
+    ) {
+      recordInMemoryOtpCooldown(cooldownKey);
       return res.json({
         success: true,
         message:
@@ -882,13 +915,16 @@ router.post("/forgot-password", async (req: AuthRequest, res: Response) => {
     }
 
     const code = generateOtp();
-    const expiry = getOtpExpiration(); // 5 minutes
-    const codeHash = hashOtp(code, user.id, "PASSWORD_RESET");
+    const { serialized, expiry } = createVerificationChallenge({
+      code,
+      userId: user.id,
+      purpose: "PASSWORD_RESET",
+    });
 
     await (prisma.user as any).update({
       where: { id: user.id },
       data: {
-        resetToken: codeHash,
+        resetToken: serialized,
         resetTokenExpiry: expiry,
       },
     });
@@ -914,13 +950,12 @@ router.post("/forgot-password", async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const isDev = process.env.NODE_ENV !== "production";
+    recordInMemoryOtpCooldown(cooldownKey);
 
     res.json({
       success: true,
       message:
         "If an account matches your details, a 6-digit recovery code has been sent.",
-      ...(isDev ? { devCode: code } : {}),
     });
   } catch (error: any) {
     console.error("Forgot password error:", error);
@@ -931,9 +966,9 @@ router.post("/forgot-password", async (req: AuthRequest, res: Response) => {
 });
 
 // POST /api/auth/reset-password — Complete password reset with verification code
-router.post("/reset-password", async (req: AuthRequest, res: Response) => {
+router.post("/reset-password", otpResetLimiter, async (req: AuthRequest, res: Response) => {
   try {
-    const { identifier, code, newPassword, confirmPassword } = req.body;
+    const { identifier, code, newPassword, confirmPassword } = req.body || {};
 
     if (!identifier || typeof identifier !== "string") {
       return res
@@ -977,16 +1012,13 @@ router.post("/reset-password", async (req: AuthRequest, res: Response) => {
       });
     }
 
-    if (!user) {
+    if (
+      !user ||
+      ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined)
+    ) {
       return res
         .status(400)
         .json({ error: "Invalid recovery code or account details." });
-    }
-
-    if ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined) {
-      return res.status(403).json({
-        error: "This account has been deactivated. Contact your administrator.",
-      });
     }
 
     const storedToken = (user as any).resetToken;
@@ -1006,14 +1038,45 @@ router.post("/reset-password", async (req: AuthRequest, res: Response) => {
         });
     }
 
+    const challenge = parseVerificationChallenge(storedToken);
+    const codeHashToCheck = challenge ? challenge.codeHash : storedToken;
+
+    if (challenge && challenge.attempts >= MAX_VERIFICATION_ATTEMPTS) {
+      await (prisma.user as any).update({
+        where: { id: user.id },
+        data: {
+          resetToken: null,
+          resetTokenExpiry: null,
+        },
+      });
+      return res.status(429).json({
+        error: "Too many invalid attempts. Please request a new reset code.",
+      });
+    }
+
     const isValidToken = verifyOtp(
       String(code).trim(),
-      storedToken,
+      codeHashToCheck,
       user.id,
       "PASSWORD_RESET",
     );
 
     if (!isValidToken) {
+      if (challenge) {
+        const { serialized, isLocked } = recordFailedAttempt(challenge);
+        await (prisma.user as any).update({
+          where: { id: user.id },
+          data: {
+            resetToken: isLocked ? null : serialized,
+            resetTokenExpiry: isLocked ? null : tokenExpiry,
+          },
+        });
+        if (isLocked) {
+          return res.status(429).json({
+            error: "Too many invalid attempts. Please request a new reset code.",
+          });
+        }
+      }
       return res
         .status(400)
         .json({ error: "Invalid recovery code. Please check and try again." });
@@ -1204,14 +1267,7 @@ router.post(
 
 // POST /api/auth/logout — Destroy session and clear cookie
 router.post("/logout", (req: AuthRequest, res: Response) => {
-  const isProd = process.env.NODE_ENV === "production" || !!process.env.VERCEL;
-  const sameSite = isProd ? "None" : "Lax";
-  const secureFlag = isProd ? " Secure;" : "";
-
-  res.setHeader(
-    "Set-Cookie",
-    `ff_user_id=; Path=/; HttpOnly; SameSite=${sameSite};${secureFlag} Max-Age=0`,
-  );
+  clearSessionCookies(res);
   res.json({ success: true, message: "Logged out successfully" });
 });
 

@@ -10,14 +10,20 @@ import {
   MAX_FILE_SIZE_BYTES,
 } from '../services/s3Service.js';
 import { getUserHierarchyContext, canViewProject } from '../services/authorizationService.js';
+import { fileUploadLimiter } from '../utils/rateLimiters.js';
 
 const router = Router();
+const SERVERLESS_MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES) || Math.floor(4.5 * 1024 * 1024);
+
+function safeErrorMessage(error: any, fallback: string): string {
+  return process.env.NODE_ENV === 'production' ? fallback : error?.message || fallback;
+}
 
 // Configure multer memory storage
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: MAX_FILE_SIZE_BYTES, // 25 MB max limit
+    fileSize: SERVERLESS_MAX_UPLOAD_BYTES,
   },
 });
 
@@ -69,7 +75,7 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
 
     const isPaginated = page !== undefined || limit !== undefined;
     const pageNum = Math.max(1, parseInt(String(page || '1'), 10) || 1);
-    const take = limit ? Math.max(1, Math.min(100, parseInt(String(limit), 10) || 50)) : 50;
+    const take = limit ? Math.min(Math.max(1, parseInt(String(limit), 10) || 50), 200) : 50;
     const skip = (pageNum - 1) * take;
 
     const selectProjection = {
@@ -120,6 +126,7 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
       where,
       orderBy: { updatedAt: 'desc' },
       select: selectProjection,
+      take: 500,
     });
 
     res.setHeader('X-Total-Count', String(documents.length));
@@ -134,6 +141,7 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
 router.post(
   '/projects/:id/documents',
   requireAuth,
+  fileUploadLimiter,
   upload.single('file'),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -156,8 +164,8 @@ router.post(
         return res.status(400).json({ error: 'File exceeds the maximum allowed size of 25 MB.' });
       }
 
-      // Validate file extension
-      const validation = validateFileType(file.originalname, file.mimetype);
+      // Validate file extension and magic bytes
+      const validation = validateFileType(file.originalname, file.buffer);
       if (!validation.valid) {
         return res.status(400).json({ error: validation.error });
       }
@@ -169,7 +177,7 @@ router.post(
       const s3Result = await uploadToS3({
         key: s3Key,
         body: file.buffer,
-        contentType: file.mimetype,
+        contentType: validation.canonicalMimeType,
       });
 
       // Create Document & DocumentVersion (v1)
@@ -186,7 +194,7 @@ router.post(
               version: 1,
               fileName: file.originalname,
               fileSize: file.size,
-              mimeType: file.mimetype,
+              mimeType: validation.canonicalMimeType,
               s3Key: s3Result.s3Key,
               s3Bucket: s3Result.s3Bucket,
               uploadedBy: user.id,
@@ -207,7 +215,7 @@ router.post(
       res.status(201).json(document);
     } catch (error: any) {
       console.error('Failed to upload document:', error);
-      res.status(500).json({ error: error.message || 'Failed to upload document' });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to upload document') });
     }
   }
 );
@@ -216,6 +224,7 @@ router.post(
 router.post(
   '/documents/:id/versions',
   requireAuth,
+  fileUploadLimiter,
   upload.single('file'),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -246,7 +255,7 @@ router.post(
         return res.status(400).json({ error: 'File exceeds the maximum allowed size of 25 MB.' });
       }
 
-      const validation = validateFileType(file.originalname, file.mimetype);
+      const validation = validateFileType(file.originalname, file.buffer);
       if (!validation.valid) {
         return res.status(400).json({ error: validation.error });
       }
@@ -257,7 +266,7 @@ router.post(
       const s3Result = await uploadToS3({
         key: s3Key,
         body: file.buffer,
-        contentType: file.mimetype,
+        contentType: validation.canonicalMimeType,
       });
 
       const newVersionRecord = await prisma.documentVersion.create({
@@ -266,7 +275,7 @@ router.post(
           version: nextVersion,
           fileName: file.originalname,
           fileSize: file.size,
-          mimeType: file.mimetype,
+          mimeType: validation.canonicalMimeType,
           s3Key: s3Result.s3Key,
           s3Bucket: s3Result.s3Bucket,
           uploadedBy: user.id,
@@ -285,7 +294,7 @@ router.post(
       res.status(201).json(newVersionRecord);
     } catch (error: any) {
       console.error('Failed to upload new document version:', error);
-      res.status(500).json({ error: error.message || 'Failed to upload version' });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to upload version') });
     }
   }
 );
@@ -322,8 +331,22 @@ router.get('/documents/:id/download', requireAuth, async (req: AuthRequest, res:
 
     const s3Data = await getFromS3(versionRecord.s3Key);
 
-    const disposition = req.query.inline === 'true' ? 'inline' : 'attachment';
-    res.setHeader('Content-Type', versionRecord.mimeType || 'application/octet-stream');
+    const SAFE_INLINE_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg']);
+    const SAFE_CANONICAL_MIMES = new Set([
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/acad',
+    ]);
+    const storedMime = (versionRecord.mimeType || '').toLowerCase().trim();
+    const safeContentType = SAFE_CANONICAL_MIMES.has(storedMime) ? storedMime : 'application/octet-stream';
+    const allowInline = req.query.inline === 'true' && SAFE_INLINE_MIMES.has(safeContentType);
+    const disposition = allowInline ? 'inline' : 'attachment';
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', safeContentType);
     res.setHeader(
       'Content-Disposition',
       `${disposition}; filename="${encodeURIComponent(versionRecord.fileName)}"`
@@ -384,7 +407,7 @@ router.delete('/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
     });
   } catch (error: any) {
     console.error('Failed to delete document:', error);
-    res.status(500).json({ error: error.message || 'Failed to delete document' });
+    res.status(500).json({ error: safeErrorMessage(error, 'Failed to delete document') });
   }
 });
 
@@ -468,7 +491,7 @@ router.delete('/documents/:id/versions/:version', requireAuth, async (req: AuthR
     });
   } catch (error: any) {
     console.error('Failed to delete document version:', error);
-    res.status(500).json({ error: error.message || 'Failed to delete document version' });
+    res.status(500).json({ error: safeErrorMessage(error, 'Failed to delete document version') });
   }
 });
 

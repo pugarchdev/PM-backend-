@@ -120,6 +120,16 @@ router.post('/:id/budget/spend', requireAuth, async (req: AuthRequest, res: Resp
       return res.status(400).json({ error: 'Spend amount must be a positive number' });
     }
 
+    if (phaseId) {
+      const phase = await prisma.phase.findFirst({
+        where: { id: String(phaseId), projectId },
+        select: { id: true },
+      });
+      if (!phase) {
+        return res.status(404).json({ error: 'Phase not found in this project' });
+      }
+    }
+
     const newProjectSpend = project.spendToDate + spendDelta;
 
     await prisma.project.update({
@@ -129,7 +139,7 @@ router.post('/:id/budget/spend', requireAuth, async (req: AuthRequest, res: Resp
 
     if (phaseId) {
       await prisma.phase.update({
-        where: { id: phaseId },
+        where: { id: String(phaseId) },
         data: { spendToDate: { increment: spendDelta } },
       });
     }

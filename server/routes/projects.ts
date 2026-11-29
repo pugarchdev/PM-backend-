@@ -3,6 +3,7 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth, requirePermission } from '../auth.js';
+import { fileUploadLimiter } from '../utils/rateLimiters.js';
 import { calculateProgress, calculatePlanPercentage, calculateProjectStatus } from '../../lib/calculations.js';
 import { formatCurrency } from '../../lib/currency.js';
 import {
@@ -257,11 +258,11 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     // Pagination support
     const isPaginated = req.query.page !== undefined || req.query.limit !== undefined;
     const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
-    const limit = Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10);
+    const limit = Math.min(Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10), 200);
 
     const paginatedItems = isPaginated
       ? filtered.slice((page - 1) * limit, page * limit)
-      : filtered;
+      : filtered.slice(0, 500);
 
     const sanitized = paginatedItems.map((p) =>
       sanitizeProjectForRole(p, canAccessBudget(ctx, user))
@@ -416,7 +417,7 @@ router.post('/', requireAuth, requirePermission('add_project'), async (req: Auth
 });
 
 // POST /api/projects/logo - Upload a project logo (Cloudinary or Base64 fallback)
-router.post('/logo', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/logo', requireAuth, fileUploadLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
@@ -438,6 +439,30 @@ router.post('/logo', requireAuth, async (req: AuthRequest, res: Response) => {
 
     if (!req.file) {
       return res.status(400).json({ error: 'Logo image file is required (field name: "logo").' });
+    }
+
+    const buf = req.file.buffer;
+    const isPng =
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a;
+    const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isWebp =
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP';
+
+    const detectedLogoMime = isPng ? 'image/png' : isJpeg ? 'image/jpeg' : isWebp ? 'image/webp' : null;
+    if (!detectedLogoMime) {
+      return res.status(400).json({
+        error: 'Invalid file type. Logo file contents must be a valid PNG, JPEG, or WebP image.',
+      });
     }
 
     const cloudinaryUrl = process.env.CLOUDINARY_URL?.trim();
@@ -490,7 +515,7 @@ router.post('/logo', requireAuth, async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const base64Logo = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
+    const base64Logo = `data:${detectedLogoMime};base64,${req.file.buffer.toString('base64')}`;
     return res.status(200).json({ logoUrl: base64Logo });
   } catch (err: any) {
     if (err instanceof multer.MulterError) {

@@ -6,6 +6,26 @@ import { getUserHierarchyContext, canViewProject, canManageProject, canAccessBud
 
 const router = Router();
 
+function sanitizeBaselineForViewer<T extends { dataSnapshot: string }>(baseline: T, hideFinancials: boolean): T {
+  if (!hideFinancials) return baseline;
+  try {
+    const snap = JSON.parse(baseline.dataSnapshot);
+    if (snap.project) {
+      snap.project.plannedBudget = 0;
+      snap.project.contingency = 0;
+    }
+    if (snap.phases) {
+      snap.phases = snap.phases.map((ph: any) => ({
+        ...ph,
+        plannedBudget: 0,
+      }));
+    }
+    return { ...baseline, dataSnapshot: JSON.stringify(snap) };
+  } catch {
+    return baseline;
+  }
+}
+
 // GET /api/projects/:id/baselines — List all baselines
 router.get('/:id/baselines', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -17,38 +37,13 @@ router.get('/:id/baselines', requireAuth, async (req: AuthRequest, res: Response
       return res.status(403).json({ error: 'You do not have access to view baselines for this project.' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      select: { ownerId: true },
-    });
-
     const baselines = await prisma.baseline.findMany({
       where: { projectId },
       orderBy: { version: 'desc' },
     });
 
     const hideFinancials = !canAccessBudget(ctx, user);
-    const sanitizedBaselines = baselines.map((b) => {
-      if (hideFinancials) {
-        try {
-          const snap = JSON.parse(b.dataSnapshot);
-          if (snap.project) {
-            snap.project.plannedBudget = 0;
-            snap.project.contingency = 0;
-          }
-          if (snap.phases) {
-            snap.phases = snap.phases.map((ph: any) => ({
-              ...ph,
-              plannedBudget: 0,
-            }));
-          }
-          return { ...b, dataSnapshot: JSON.stringify(snap) };
-        } catch {
-          return b;
-        }
-      }
-      return b;
-    });
+    const sanitizedBaselines = baselines.map((b) => sanitizeBaselineForViewer(b, hideFinancials));
 
     res.json(sanitizedBaselines);
   } catch (error) {
@@ -178,7 +173,8 @@ router.post('/:id/baselines', requireAuth, async (req: AuthRequest, res: Respons
       },
     });
 
-    res.status(201).json(baseline);
+    const hideFinancials = !canAccessBudget(ctx, user);
+    res.status(201).json(sanitizeBaselineForViewer(baseline, hideFinancials));
   } catch (error) {
     console.error('Failed to create baseline:', error);
     res.status(500).json({ error: 'Failed to create baseline' });
@@ -279,7 +275,7 @@ router.get('/:id/baselines/compare', requireAuth, async (req: AuthRequest, res: 
       0
     );
 
-    const hideBudget = !ctx.isExecutive && project.ownerId !== user.id && ctx.roleRank > 2;
+    const hideBudget = !canAccessBudget(ctx, user);
     const budgetComparison =
       hideBudget
         ? { baselinedBudget: 0, currentBudget: 0, deltaBudget: 0 }

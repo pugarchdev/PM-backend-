@@ -7,12 +7,16 @@ if (!process.env.DATABASE_URL || !process.env.APP_URL) {
 }
 dotenv.config();
 
-import express from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import cors from 'cors';
+import helmet from 'helmet';
+import multer from 'multer';
 
 import { authenticate } from './server/auth.js';
 import { initSocket, getIO } from './server/socket.js';
+import { isAllowedOrigin } from './server/utils/origins.js';
+import { globalApiLimiter } from './server/utils/rateLimiters.js';
 
 import authRouter from './server/routes/auth.js';
 import projectsRouter from './server/routes/projects.js';
@@ -39,35 +43,71 @@ import leaveRouter from './server/routes/leave.js';
 import { processDueReminders } from './server/services/reminderService.js';
 
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  })
+);
 
 const httpServer = http.createServer(app);
 
 // Initialize Socket.IO
 initSocket(httpServer);
 
-// CORS configuration for production & development
+// Strict CORS configuration for production & development
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (like server-to-server, curl, mobile apps)
+      // Allow requests with no origin (server-to-server, curl, mobile apps)
       if (!origin) return callback(null, true);
-      const appUrl = process.env.APP_URL;
-      if (
-        !appUrl ||
-        origin === appUrl ||
-        origin.endsWith('.vercel.app') ||
-        origin.includes('localhost') ||
-        origin.includes('127.0.0.1')
-      ) {
+      if (isAllowedOrigin(origin)) {
         return callback(null, true);
       }
-      return callback(null, true);
+      return callback(new Error('Not allowed by CORS'));
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-user-id', 'Cookie'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie'],
   })
 );
+
+// CSRF Origin/Referer guard for cookie-authenticated state-changing /api/* requests
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  const method = req.method.toUpperCase();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    return next();
+  }
+
+  const cookieHeader = req.headers.cookie || '';
+  const hasSessionCookie =
+    /(?:^|;\s*)ff_session=/.test(cookieHeader) || /(?:^|;\s*)ff_user_id=/.test(cookieHeader);
+
+  if (!hasSessionCookie) {
+    return next();
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  let candidateOrigin = originHeader;
+
+  if (!candidateOrigin && typeof req.headers.referer === 'string') {
+    try {
+      candidateOrigin = new URL(req.headers.referer).origin;
+    } catch {
+      candidateOrigin = '';
+    }
+  }
+
+  if (!candidateOrigin || !isAllowedOrigin(candidateOrigin)) {
+    return res.status(403).json({ error: 'Forbidden: Cross-origin request blocked.' });
+  }
+
+  return next();
+});
+
+// Global API rate limiter
+app.use('/api', globalApiLimiter);
 
 // Route Socket.IO polling requests directly to Socket.IO engine (prior to JSON body parsing)
 app.use((req, res, next) => {
@@ -152,6 +192,31 @@ app.post('/api/internal/process-reminders', async (req, res) => {
     console.error('[Internal] process-reminders failed:', error);
     return res.status(500).json({ error: 'Failed to process reminders' });
   }
+});
+
+// Global Express error handler
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[Server Error]:', err);
+
+  if (err?.message === 'Not allowed by CORS') {
+    return res.status(403).json({ error: 'Forbidden: Origin not allowed by CORS policy.' });
+  }
+
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'Uploaded file exceeds the maximum allowed size limit.' });
+    }
+    return res.status(400).json({ error: err.message });
+  }
+
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err)) {
+    return res.status(400).json({ error: 'Invalid JSON request payload.' });
+  }
+
+  const isProd = process.env.NODE_ENV === 'production';
+  return res.status(err?.status || 500).json({
+    error: isProd ? 'Internal server error' : err?.message || 'Internal server error',
+  });
 });
 
 // Local development only (skip auto-listen in test runner or on Vercel)

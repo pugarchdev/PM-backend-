@@ -353,11 +353,11 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     // Optional pagination
     const isPaginated = req.query.page !== undefined || req.query.limit !== undefined;
     const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
-    const limit = Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10);
+    const limit = Math.min(Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10), 200);
 
     const paginatedItems = isPaginated
       ? filteredWorkload.slice((page - 1) * limit, page * limit)
-      : filteredWorkload;
+      : filteredWorkload.slice(0, 500);
 
     const responsePayload: any = {
       weekStartDate: weekDate.toISOString(),
