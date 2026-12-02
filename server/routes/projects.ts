@@ -4,6 +4,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth, requirePermission } from '../auth.js';
 import { fileUploadLimiter } from '../utils/rateLimiters.js';
+import { handleBulkCreatePhaseTasks } from './tasks.js';
 import { calculateProgress, calculatePlanPercentage, calculateProjectStatus } from '../../lib/calculations.js';
 import { formatCurrency } from '../../lib/currency.js';
 import {
@@ -584,6 +585,9 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
                     role: true,
                     roleDefinition: { select: { id: true, name: true, rank: true, isExecutive: true } },
                   },
+                },
+                createdBy: {
+                  select: { id: true, name: true },
                 },
                 qualityChecks: {
                   include: {
@@ -1239,45 +1243,118 @@ router.post('/:id/members', requireAuth, async (req: AuthRequest, res: Response)
       });
     }
 
-    const { userId, role = 'Member' } = req.body;
-    if (!userId || typeof userId !== 'string') {
-      return res.status(400).json({ error: 'userId is required' });
+    const { userId, userIds, role = 'Member' } = req.body || {};
+    const isBatchRequest = Array.isArray(userIds);
+    const rawIds: unknown[] = isBatchRequest ? userIds : userId !== undefined ? [userId] : [];
+    const normalizedIds = Array.from(
+      new Set(
+        rawIds
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter(Boolean)
+      )
+    );
+
+    if (normalizedIds.length === 0) {
+      return res.status(400).json({ error: 'At least one userId is required' });
     }
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: userId },
+    if (normalizedIds.length > 100) {
+      return res.status(400).json({ error: 'Cannot add more than 100 members in a single request.' });
+    }
+
+    const cleanRole = typeof role === 'string' && role.trim() ? role.trim() : 'Member';
+
+    const targetUsers = await prisma.user.findMany({
+      where: { id: { in: normalizedIds } },
       select: { id: true, deletedAt: true, isSignupCompleted: true },
     });
-    if (!targetUser || targetUser.deletedAt !== null) {
-      return res.status(404).json({ error: 'Target user does not exist' });
-    }
-    if (!targetUser.isSignupCompleted) {
-      return res.status(400).json({ error: 'Only active users who have completed signup can be added.' });
+    const targetUserMap = new Map(targetUsers.map((u) => [u.id, u]));
+
+    // Preserve exact single-user error responses for backwards compatibility
+    if (!isBatchRequest) {
+      const singleId = normalizedIds[0];
+      const targetUser = targetUserMap.get(singleId);
+      if (!targetUser || targetUser.deletedAt !== null) {
+        return res.status(404).json({ error: 'Target user does not exist' });
+      }
+      if (!targetUser.isSignupCompleted) {
+        return res.status(400).json({ error: 'Only active users who have completed signup can be added.' });
+      }
+      if (targetUser.id === project.ownerId) {
+        return res.status(409).json({ error: 'This user is already the owner of this project.' });
+      }
     }
 
-    if (targetUser.id === project.ownerId) {
-      return res.status(409).json({ error: 'This user is already the owner of this project.' });
+    const validIds: string[] = [];
+    let invalidCount = 0;
+    for (const id of normalizedIds) {
+      const targetUser = targetUserMap.get(id);
+      if (!targetUser || targetUser.deletedAt !== null || !targetUser.isSignupCompleted) {
+        invalidCount++;
+        continue;
+      }
+      if (targetUser.id === project.ownerId) {
+        invalidCount++;
+        continue;
+      }
+      validIds.push(id);
     }
 
-    const existingMembership = await prisma.projectMembership.findUnique({
-      where: { projectId_userId: { projectId: project.id, userId } },
-      select: { id: true },
+    if (validIds.length === 0) {
+      return res.status(400).json({
+        error: 'No eligible active users found to add to this project.',
+      });
+    }
+
+    const existingMemberships = await prisma.projectMembership.findMany({
+      where: { projectId: project.id, userId: { in: validIds } },
+      select: { userId: true },
     });
-    if (existingMembership) {
-      return res.status(409).json({ error: 'User is already a member of this project.' });
+    const existingSet = new Set(existingMemberships.map((m) => m.userId));
+
+    const idsToAdd = validIds.filter((id) => !existingSet.has(id));
+    if (idsToAdd.length === 0) {
+      return res.status(409).json({
+        error: isBatchRequest
+          ? 'All selected users are already members of this project.'
+          : 'User is already a member of this project.',
+      });
     }
 
-    const membership = await prisma.projectMembership.create({
-      data: { projectId: project.id, userId, role: typeof role === 'string' && role.trim() ? role.trim() : 'Member' },
-      include: {
-        user: {
-          select: { id: true, name: true, email: true, role: true, avatarUrl: true },
+    const createdMemberships = await prisma.$transaction(async (tx) => {
+      await tx.projectMembership.createMany({
+        data: idsToAdd.map((uid) => ({
+          projectId: project.id,
+          userId: uid,
+          role: cleanRole,
+        })),
+        skipDuplicates: true,
+      });
+
+      return tx.projectMembership.findMany({
+        where: { projectId: project.id, userId: { in: idsToAdd } },
+        include: {
+          user: {
+            select: { id: true, name: true, email: true, role: true, avatarUrl: true },
+          },
         },
-      },
+      });
     });
 
-    clearUserHierarchyCache(userId);
-    res.status(201).json(membership);
+    for (const uid of idsToAdd) {
+      clearUserHierarchyCache(uid);
+    }
+
+    if (!isBatchRequest) {
+      return res.status(201).json(createdMemberships[0]);
+    }
+
+    res.status(201).json({
+      addedCount: createdMemberships.length,
+      skippedCount: existingSet.size + invalidCount,
+      memberships: createdMemberships,
+    });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to add project member' });
   }
@@ -1656,5 +1733,8 @@ router.get('/:id/assignable-members', requireAuth, async (req: AuthRequest, res:
     res.status(500).json({ error: 'Failed to fetch assignable project members' });
   }
 });
+
+// POST /api/projects/:projectId/phases/:phaseId/tasks/bulk - Bulk create tasks in a phase
+router.post('/:projectId/phases/:phaseId/tasks/bulk', requireAuth, handleBulkCreatePhaseTasks);
 
 export default router;

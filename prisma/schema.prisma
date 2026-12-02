@@ -214,6 +214,7 @@ model Task {
   priority       String         @default("Normal")
   plannedStart   DateTime
   plannedEnd     DateTime
+  startDate      DateTime?
   plannedHours   Int            @default(0)
   actualHours    Int            @default(0)
   frequency      String         @default("ONE_TIME") // "ONE_TIME" | "DAILY" | "WEEKLY"

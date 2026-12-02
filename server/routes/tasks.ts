@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest } from '../auth.js';
-import { TaskCreateSchema, TaskUpdateSchema } from '../../lib/validators.js';
+import { TaskCreateSchema, TaskUpdateSchema, BulkTaskCreateSchema } from '../../lib/validators.js';
 import {
   getUserHierarchyContext,
   canViewProject,
@@ -29,11 +29,26 @@ function computeEffectivePlannedHours(
   return plannedHours;
 }
 
-function resolveEffectiveRank(user: { role?: string | null; roleDefinition?: { rank: number } | null }): number {
+function normalizeTaskFrequency(freq?: string): 'ONE_TIME' | 'DAILY' | 'WEEKLY' {
+  if (freq === 'DAILY') return 'DAILY';
+  if (freq === 'WEEKLY') return 'WEEKLY';
+  return 'ONE_TIME';
+}
+
+function parseTaskDate(val?: string | Date | null): { date: Date | null; invalid: boolean } {
+  if (val === undefined || val === null || val === '') {
+    return { date: null, invalid: false };
+  }
+  const dt = val instanceof Date ? new Date(val.getTime()) : new Date(val);
+  if (isNaN(dt.getTime())) {
+    return { date: null, invalid: true };
+  }
+  return { date: dt, invalid: false };
+}
+
+function resolveEffectiveRank(user: { role?: string | null; roleDefinition?: { rank: number; isExecutive?: boolean } | null }): number {
   if (user.roleDefinition?.rank !== undefined) return user.roleDefinition.rank;
-  if (user.role === 'CEO' || user.role === 'HR') return 1;
-  if (user.role === 'CTO' || user.role === 'ProjectOwner') return 2;
-  if (user.role === 'Intern') return 4;
+  if (user.roleDefinition?.isExecutive) return 1;
   return 3;
 }
 
@@ -45,6 +60,7 @@ const taskListSelect = {
   phaseId: true,
   title: true,
   assigneeId: true,
+  createdById: true,
   priority: true,
   plannedStart: true,
   plannedEnd: true,
@@ -71,6 +87,9 @@ const taskListSelect = {
         select: { id: true, name: true, rank: true, isExecutive: true },
       },
     },
+  },
+  createdBy: {
+    select: { id: true, name: true },
   },
   qualityChecks: {
     select: {
@@ -443,9 +462,23 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       targetAssigneeIds = dedupedIds.length > 0 ? dedupedIds : [null];
     }
 
-    const startDt = new Date(validation.data.plannedStart);
-    const endDt = new Date(validation.data.plannedEnd);
-    const frequency = validation.data.frequency || 'ONE_TIME';
+    const frequency = normalizeTaskFrequency(validation.data.frequency);
+    const parsedStart = parseTaskDate(validation.data.startDate ?? validation.data.plannedStart);
+    const parsedEnd = parseTaskDate(validation.data.endDate ?? validation.data.dueDate ?? validation.data.plannedEnd);
+
+    if (parsedStart.invalid) {
+      return res.status(400).json({ error: 'Invalid start date format.' });
+    }
+    if (parsedEnd.invalid) {
+      return res.status(400).json({ error: 'Invalid end date format.' });
+    }
+
+    const startDt = parsedStart.date ?? new Date();
+    const endDt = parsedEnd.date ?? startDt;
+    if (endDt.getTime() < startDt.getTime()) {
+      return res.status(400).json({ error: 'End date cannot be earlier than start date.' });
+    }
+
     const dailyHours = validation.data.dailyHours ?? null;
     const effectivePlannedHours = computeEffectivePlannedHours(
       startDt,
@@ -499,6 +532,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
           },
           include: {
             assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+            createdBy: { select: { id: true, name: true } },
             qualityChecks: true,
           },
         });
@@ -671,20 +705,51 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: validation.error.issues[0]?.message || 'Invalid input' });
     }
 
-    const data: any = { ...validation.data };
-    if (data.plannedStart) data.plannedStart = new Date(data.plannedStart);
-    if (data.plannedEnd) data.plannedEnd = new Date(data.plannedEnd);
+    const rawData: any = { ...validation.data };
+    const parsedStart = parseTaskDate(rawData.startDate ?? rawData.plannedStart);
+    const parsedEnd = parseTaskDate(rawData.endDate ?? rawData.dueDate ?? rawData.plannedEnd);
+
+    if (parsedStart.invalid) {
+      return res.status(400).json({ error: 'Invalid start date format.' });
+    }
+    if (parsedEnd.invalid) {
+      return res.status(400).json({ error: 'Invalid end date format.' });
+    }
+
+    const incomingAssigneeIds: string[] | undefined = Array.isArray(rawData.assigneeIds)
+      ? Array.from(new Set(rawData.assigneeIds.filter((id: any) => typeof id === 'string' && id.trim())))
+      : undefined;
+
+    const data: any = { ...rawData };
+    delete data.startDate;
+    delete data.endDate;
+    delete data.dueDate;
+    delete data.assigneeIds;
+
+    if (incomingAssigneeIds !== undefined) {
+      data.assigneeId = incomingAssigneeIds.length > 0 ? incomingAssigneeIds[0] : null;
+    }
+
+    if (parsedStart.date) data.plannedStart = parsedStart.date;
+    if (parsedEnd.date) data.plannedEnd = parsedEnd.date;
+    if (data.frequency !== undefined) {
+      data.frequency = normalizeTaskFrequency(data.frequency);
+    }
 
     const effectiveStart = data.plannedStart || task.plannedStart;
     const effectiveEnd = data.plannedEnd || task.plannedEnd;
     if (effectiveEnd.getTime() < effectiveStart.getTime()) {
-      return res.status(400).json({ error: 'End date cannot be earlier than start date' });
+      return res.status(400).json({ error: 'End date cannot be earlier than start date.' });
     }
 
-    if (data.assigneeId !== undefined && data.assigneeId !== task.assigneeId) {
+    const isChangingAssignees =
+      (data.assigneeId !== undefined && data.assigneeId !== task.assigneeId) ||
+      (incomingAssigneeIds !== undefined && incomingAssigneeIds.length > 1);
+
+    if (isChangingAssignees) {
       if (!canAssignProjectTasks(ctx, task.phase.project)) {
         return res.status(403).json({
-          error: 'Forbidden: Only CEO, CTO, or the Project Owner can reassign tasks.',
+          error: 'Forbidden: Only authorized project managers or executives can reassign tasks.',
         });
       }
     }
@@ -709,14 +774,21 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       }
     }
 
-    if (data.assigneeId && data.assigneeId !== task.assigneeId) {
+    const allTargetAssigneeIds =
+      incomingAssigneeIds && incomingAssigneeIds.length > 0
+        ? incomingAssigneeIds
+        : data.assigneeId
+          ? [data.assigneeId]
+          : [];
+
+    if (allTargetAssigneeIds.length > 0) {
       const now = new Date();
       const taskStart = data.plannedStart ? new Date(data.plannedStart) : task.plannedStart;
       const taskEnd = data.plannedEnd ? new Date(data.plannedEnd) : task.plannedEnd;
 
       const activeLeave = await prisma.leaveRequest.findFirst({
         where: {
-          requestedBy: data.assigneeId,
+          requestedBy: { in: allTargetAssigneeIds },
           status: 'Approved',
           OR: [
             { startDate: { lte: now }, endDate: { gte: now } },
@@ -733,34 +805,68 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const updated = await prisma.task.update({
-      where: { id: task.id },
-      data,
-      include: {
-        assignee: { select: { id: true, name: true, avatarUrl: true } },
-        qualityChecks: true,
-      },
-    });
+    const extraAssigneeIds =
+      incomingAssigneeIds && incomingAssigneeIds.length > 1 ? incomingAssigneeIds.slice(1) : [];
 
-    // If reassigned to a new user, ensure they have project membership
-    if (updated.assigneeId) {
-      await prisma.projectMembership.upsert({
-        where: {
-          projectId_userId: {
-            projectId: task.phase.project.id,
-            userId: updated.assigneeId,
-          },
-        },
-        update: {},
-        create: {
-          projectId: task.phase.project.id,
-          userId: updated.assigneeId,
-          role: 'Member',
+    const { updated, createdTasks } = await prisma.$transaction(async (tx) => {
+      const updatedTask = await tx.task.update({
+        where: { id: task.id },
+        data,
+        include: {
+          assignee: { select: { id: true, name: true, avatarUrl: true } },
+          createdBy: { select: { id: true, name: true } },
+          qualityChecks: true,
         },
       });
-    }
 
-    res.json(updated);
+      const extraCreated: any[] = [];
+      for (const extraAssigneeId of extraAssigneeIds) {
+        const created = await tx.task.create({
+          data: {
+            phaseId: updatedTask.phaseId,
+            title: updatedTask.title,
+            assigneeId: extraAssigneeId,
+            createdById: updatedTask.createdById ?? ctx.userId,
+            priority: updatedTask.priority,
+            plannedStart: updatedTask.plannedStart,
+            plannedEnd: updatedTask.plannedEnd,
+            plannedHours: updatedTask.plannedHours,
+            frequency: updatedTask.frequency,
+            dailyHours: updatedTask.dailyHours,
+            dependsOn: updatedTask.dependsOn,
+            isBaselined: updatedTask.isBaselined,
+            state: updatedTask.state,
+          },
+          include: {
+            assignee: { select: { id: true, name: true, avatarUrl: true } },
+            createdBy: { select: { id: true, name: true } },
+            qualityChecks: true,
+          },
+        });
+        extraCreated.push(created);
+      }
+
+      for (const uid of allTargetAssigneeIds) {
+        await tx.projectMembership.upsert({
+          where: {
+            projectId_userId: {
+              projectId: task.phase.project.id,
+              userId: uid,
+            },
+          },
+          update: {},
+          create: {
+            projectId: task.phase.project.id,
+            userId: uid,
+            role: 'Member',
+          },
+        });
+      }
+
+      return { updated: updatedTask, createdTasks: extraCreated };
+    });
+
+    res.json({ ...updated, createdTasks });
   } catch (error: any) {
     console.error('Failed to update task:', error);
     res.status(500).json({ error: 'Failed to update task' });
@@ -850,6 +956,7 @@ router.post('/:id/state', async (req: AuthRequest, res: Response) => {
       data: { state },
       include: {
         assignee: { select: { id: true, name: true, avatarUrl: true } },
+        createdBy: { select: { id: true, name: true } },
         qualityChecks: true,
       },
     });
@@ -934,6 +1041,7 @@ router.post('/:id/daily-toggle', async (req: AuthRequest, res: Response) => {
       },
       include: {
         assignee: { select: { id: true, name: true, avatarUrl: true } },
+        createdBy: { select: { id: true, name: true } },
         qualityChecks: true,
       },
     });
@@ -1214,5 +1322,338 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
     res.status(500).json({ error: 'Failed to delete task' });
   }
 });
+
+export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response) {
+  try {
+    const user = req.user;
+    if (!user) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const { projectId, phaseId } = req.params;
+    const ctx = await getUserHierarchyContext(user.id);
+
+    const phase = await prisma.phase.findFirst({
+      where: { id: phaseId, projectId },
+      include: {
+        project: {
+          include: {
+            memberships: { select: { userId: true } },
+          },
+        },
+      },
+    });
+
+    if (!phase) {
+      return res.status(404).json({ error: 'Phase not found in this project.' });
+    }
+
+    if (!canViewProject(ctx, phase.projectId)) {
+      return res.status(403).json({
+        error: 'Forbidden: You must have access to this project to create tasks.',
+      });
+    }
+
+    const validation = BulkTaskCreateSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        error: validation.error.issues[0]?.message || 'Invalid bulk task payload.',
+        rowErrors: validation.error.issues.map((issue) => ({
+          path: issue.path.join('.'),
+          error: issue.message,
+        })),
+      });
+    }
+
+    const isPostBaseline = !!phase.project.baselineId;
+    const canAssignOthers = canAssignProjectTasks(ctx, phase.project);
+
+    // Collect all referenced assignee IDs across all rows for batch validation
+    const allReferencedIds = new Set<string>();
+    for (const item of validation.data.tasks) {
+      const ids =
+        item.assigneeIds && item.assigneeIds.length > 0
+          ? item.assigneeIds
+          : item.assigneeId
+            ? [item.assigneeId]
+            : [];
+      for (const id of ids) {
+        if (id) allReferencedIds.add(id);
+      }
+    }
+
+    const projectMemberPool = new Set<string>([
+      phase.project.ownerId,
+      ...phase.project.memberships.map((m) => m.userId),
+    ]);
+
+    const referencedArray = Array.from(allReferencedIds);
+    const [activeUsers, approvedLeaves] = await Promise.all([
+      referencedArray.length > 0
+        ? prisma.user.findMany({
+            where: {
+              id: { in: referencedArray },
+              deletedAt: null,
+              isSignupCompleted: true,
+            },
+            select: { id: true, name: true },
+          })
+        : Promise.resolve([]),
+      referencedArray.length > 0
+        ? prisma.leaveRequest.findMany({
+            where: {
+              requestedBy: { in: referencedArray },
+              status: 'Approved',
+            },
+            include: { requester: { select: { name: true } } },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const activeUserMap = new Map(activeUsers.map((u) => [u.id, u]));
+
+    interface PreparedRow {
+      rowIndex: number;
+      title: string;
+      priority: 'Low' | 'Normal' | 'High';
+      startDt: Date;
+      endDt: Date;
+      plannedHours: number;
+      frequency: 'ONE_TIME' | 'DAILY' | 'WEEKLY';
+      dailyHours: number | null;
+      dependsOn: string | null;
+      targetAssigneeIds: (string | null)[];
+    }
+
+    const preparedRows: PreparedRow[] = [];
+    const rowErrors: Array<{ rowIndex: number; title?: string; error: string }> = [];
+    const now = new Date();
+
+    for (let i = 0; i < validation.data.tasks.length; i++) {
+      const item = validation.data.tasks[i];
+      const frequency = normalizeTaskFrequency(item.frequency);
+      const parsedStart = parseTaskDate(item.startDate ?? item.plannedStart);
+      const parsedEnd = parseTaskDate(item.endDate ?? item.dueDate ?? item.plannedEnd);
+
+      if (parsedStart.invalid) {
+        rowErrors.push({ rowIndex: i, title: item.title, error: 'Invalid start date format.' });
+        continue;
+      }
+      if (parsedEnd.invalid) {
+        rowErrors.push({ rowIndex: i, title: item.title, error: 'Invalid end date format.' });
+        continue;
+      }
+
+      const startDt = parsedStart.date ?? new Date();
+      const endDt = parsedEnd.date ?? startDt;
+      if (endDt.getTime() < startDt.getTime()) {
+        rowErrors.push({
+          rowIndex: i,
+          title: item.title,
+          error: 'End date cannot be earlier than start date.',
+        });
+        continue;
+      }
+
+      const rawIds =
+        item.assigneeIds && item.assigneeIds.length > 0
+          ? item.assigneeIds
+          : item.assigneeId
+            ? [item.assigneeId]
+            : [];
+      const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
+
+      let targetAssigneeIds: (string | null)[];
+      if (!canAssignOthers) {
+        if (dedupedIds.some((id) => id !== ctx.userId) || dedupedIds.length > 1) {
+          rowErrors.push({
+            rowIndex: i,
+            title: item.title,
+            error: 'You can only create tasks assigned to yourself.',
+          });
+          continue;
+        }
+        targetAssigneeIds = [ctx.userId];
+      } else {
+        targetAssigneeIds = dedupedIds.length > 0 ? dedupedIds : [null];
+      }
+
+      const nonNullIds = targetAssigneeIds.filter((id): id is string => Boolean(id));
+      const invalidUser = nonNullIds.find(
+        (id) => !activeUserMap.has(id) || (!canAssignOthers && !projectMemberPool.has(id))
+      );
+      if (invalidUser) {
+        rowErrors.push({
+          rowIndex: i,
+          title: item.title,
+          error: `Assignee "${invalidUser}" is not an active eligible user.`,
+        });
+        continue;
+      }
+
+      const overlappingLeave = approvedLeaves.find(
+        (lv) =>
+          nonNullIds.includes(lv.requestedBy) &&
+          ((lv.startDate <= now && lv.endDate >= now) ||
+            (lv.startDate <= endDt && lv.endDate >= startDt))
+      );
+      if (overlappingLeave) {
+        rowErrors.push({
+          rowIndex: i,
+          title: item.title,
+          error: `Cannot assign task to ${overlappingLeave.requester.name}: User is on approved leave.`,
+        });
+        continue;
+      }
+
+      const dailyHours = item.dailyHours ?? null;
+      const effectivePlannedHours = computeEffectivePlannedHours(
+        startDt,
+        endDt,
+        item.plannedHours ?? 0,
+        frequency,
+        dailyHours
+      );
+
+      preparedRows.push({
+        rowIndex: i,
+        title: item.title,
+        priority: item.priority || 'Normal',
+        startDt,
+        endDt,
+        plannedHours: effectivePlannedHours,
+        frequency,
+        dailyHours,
+        dependsOn: item.dependsOn || null,
+        targetAssigneeIds,
+      });
+    }
+
+    if (rowErrors.length > 0) {
+      return res.status(400).json({
+        error: `Validation failed on ${rowErrors.length} task row(s).`,
+        rowErrors,
+      });
+    }
+
+    const allAssigneeIdsToEnsureMembership = Array.from(
+      new Set(
+        preparedRows.flatMap((r) =>
+          r.targetAssigneeIds.filter((id): id is string => Boolean(id))
+        )
+      )
+    );
+
+    const createdTasks = await prisma.$transaction(async (tx) => {
+      const created: any[] = [];
+
+      for (const row of preparedRows) {
+        for (const targetAssigneeId of row.targetAssigneeIds) {
+          const t = await tx.task.create({
+            data: {
+              phaseId: phase.id,
+              title: row.title,
+              assigneeId: targetAssigneeId,
+              createdById: ctx.userId,
+              priority: row.priority,
+              plannedStart: row.startDt,
+              plannedEnd: row.endDt,
+              plannedHours: row.plannedHours,
+              frequency: row.frequency,
+              dailyHours: row.dailyHours,
+              dependsOn: row.dependsOn,
+              isBaselined: !isPostBaseline,
+              state: 'Not started',
+            },
+            include: {
+              assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+              qualityChecks: true,
+            },
+          });
+          created.push(t);
+
+          if (isPostBaseline) {
+            await tx.changeLogEntry.create({
+              data: {
+                projectId: phase.projectId,
+                what: `Task Added Post-Baseline: ${t.title}`,
+                fromValue: 'None',
+                toValue: `Planned: ${t.plannedHours} hrs`,
+                actorId: user.id,
+                sourceType: 'TASK_POST_BASELINE',
+                sourceId: t.id,
+                entityType: 'TASK',
+                entityId: t.id,
+                action: 'CREATE_POST_BASELINE',
+                details: `Task "${t.title}" added to phase "${phase.name}" after project baseline.`,
+                changedBy: user.name,
+              },
+            });
+          }
+        }
+      }
+
+      for (const assigneeUserId of allAssigneeIdsToEnsureMembership) {
+        await tx.projectMembership.upsert({
+          where: {
+            projectId_userId: {
+              projectId: phase.projectId,
+              userId: assigneeUserId,
+            },
+          },
+          update: {},
+          create: {
+            projectId: phase.projectId,
+            userId: assigneeUserId,
+            role: 'Member',
+          },
+        });
+      }
+
+      return created;
+    });
+
+    // Post-transaction assignment notifications & emails
+    const assignedTasks = createdTasks.filter((t) => t.assigneeId && t.assigneeId !== ctx.userId);
+    for (const t of assignedTasks) {
+      try {
+        await createNotification({
+          userId: t.assigneeId!,
+          projectId: phase.projectId,
+          title: 'New Task Assigned',
+          message: `You were assigned: "${t.title}" (${t.plannedHours} hrs planned)`,
+          type: 'task_assignment',
+          linkUrl: `/projects/${phase.projectId}`,
+        });
+
+        if (t.assignee?.email) {
+          await sendTaskAssignmentEmail({
+            to: t.assignee.email,
+            assigneeName: t.assignee.name,
+            assignerName: user.name,
+            projectName: phase.project.name,
+            taskTitle: t.title,
+            priority: t.priority,
+            plannedStart: t.plannedStart,
+            plannedEnd: t.plannedEnd,
+            plannedHours: t.plannedHours,
+            frequency: t.frequency,
+            dailyHours: t.dailyHours,
+          });
+        }
+      } catch (notifyErr) {
+        console.error('[Tasks] Failed to send bulk assignment notification/email:', notifyErr);
+      }
+    }
+
+    return res.status(201).json({
+      createdCount: createdTasks.length,
+      tasks: createdTasks,
+    });
+  } catch (error: any) {
+    console.error('Failed to bulk create tasks:', error);
+    return res.status(500).json({ error: 'Failed to bulk create tasks' });
+  }
+}
 
 export default router;

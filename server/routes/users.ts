@@ -848,6 +848,14 @@ router.post('/:id/resend-invite', requireAuth, inviteBulkLimiter, requirePermiss
       return res.status(403).json({ error: 'Cannot resend invite for a user at or above your hierarchy level' });
     }
 
+    await prisma.user.update({
+      where: { id: targetUser.id },
+      data: {
+        verificationCode: null,
+        verificationExpiry: null,
+      },
+    });
+
     const portalUrl = resolvePortalUrl(req, req.body?.portalUrl);
     await sendPreRegistrationEmail({
       to: targetUser.email,
@@ -858,10 +866,56 @@ router.post('/:id/resend-invite', requireAuth, inviteBulkLimiter, requirePermiss
       portalUrl,
     });
 
-    res.status(200).json({ message: 'Invitation email resent successfully.' });
+    res.status(200).json({ message: 'Invitation email resent and verification limit reset successfully.' });
   } catch (error: any) {
     console.error('Resend invite error:', error);
     res.status(500).json({ error: 'Failed to resend invitation email' });
+  }
+});
+
+/**
+ * POST /api/users/:id/reset-otp-limit
+ * Resets the signup email verification OTP request/attempt limit for a pending user.
+ */
+router.post('/:id/reset-otp-limit', requireAuth, inviteBulkLimiter, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
+  try {
+    const targetUser = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      include: { roleDefinition: true },
+    });
+
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    if (targetUser.deletedAt !== null) {
+      return res.status(400).json({ error: 'Cannot reset verification limit for a deleted user.' });
+    }
+    if (targetUser.isSignupCompleted) {
+      return res.status(400).json({ error: 'User has already completed signup.' });
+    }
+
+    const targetRoleRank = targetUser.roleDefinition?.rank ?? 3;
+    const callerUnrestricted = isUnrestrictedUser(req.user);
+
+    if (
+      !canManageTargetRank(req.user!, targetRoleRank) ||
+      (!callerUnrestricted && (targetUser.roleDefinition?.bypassPermissions || targetUser.roleDefinition?.isExecutive))
+    ) {
+      return res.status(403).json({ error: 'Cannot reset verification limit for a user at or above your hierarchy level.' });
+    }
+
+    await prisma.user.update({
+      where: { id: targetUser.id },
+      data: {
+        verificationCode: null,
+        verificationExpiry: null,
+      },
+    });
+
+    res.status(200).json({ message: 'Verification OTP limit reset successfully.' });
+  } catch (error: any) {
+    console.error('Reset OTP limit error:', error);
+    res.status(500).json({ error: 'Failed to reset verification OTP limit' });
   }
 });
 
