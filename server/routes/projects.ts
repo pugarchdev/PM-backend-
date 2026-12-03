@@ -799,8 +799,11 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
 
     const newStart = data.startDate ? new Date(data.startDate) : project.startDate;
     const newEnd = data.endDate ? new Date(data.endDate) : project.endDate;
+    if (Number.isNaN(newStart.getTime()) || Number.isNaN(newEnd.getTime())) {
+      return res.status(400).json({ error: 'Invalid project start or end date.' });
+    }
     if (newEnd.getTime() < newStart.getTime()) {
-      return res.status(400).json({ error: 'Project end date cannot precede start date' });
+      return res.status(400).json({ error: 'End date cannot be earlier than start date.' });
     }
 
     const updateData: any = {};

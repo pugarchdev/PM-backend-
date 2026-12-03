@@ -2,9 +2,21 @@ import { z } from 'zod';
 
 export const TaskFrequencySchema = z.enum(['ONCE', 'ONE_TIME', 'DAILY', 'WEEKLY']);
 
+export const TaskDescriptionSchema = z
+  .union([
+    z
+      .string()
+      .trim()
+      .max(5000, 'Description cannot exceed 5000 characters')
+      .transform((val) => (val.length === 0 ? null : val)),
+    z.null(),
+  ])
+  .optional();
+
 export const TaskCreateSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(120, 'Title cannot exceed 120 characters'),
+    description: TaskDescriptionSchema,
     phaseId: z.string().min(1, 'Phase is required'),
     assigneeId: z.string().nullable().optional(),
     assigneeIds: z.array(z.string().min(1)).max(50).optional(),
@@ -38,6 +50,7 @@ export const TaskCreateSchema = z
 export const TaskUpdateSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(120, 'Title cannot exceed 120 characters').optional(),
+    description: TaskDescriptionSchema,
     phaseId: z.string().min(1, 'Phase is required').optional(),
     assigneeId: z.string().nullable().optional(),
     assigneeIds: z.array(z.string().min(1)).max(50).optional(),
@@ -76,6 +89,7 @@ export const TaskUpdateSchema = z
 
 export const BulkTaskItemSchema = z.object({
   title: z.string().trim().min(1, 'Title is required').max(120, 'Title cannot exceed 120 characters'),
+  description: TaskDescriptionSchema,
   assigneeId: z.string().nullable().optional(),
   assigneeIds: z.array(z.string().min(1)).max(50).optional(),
   priority: z.enum(['Low', 'Normal', 'High']).optional().default('Normal'),
@@ -108,10 +122,21 @@ export const PhaseCreateSchema = z
     (data) => {
       const start = new Date(data.plannedStart).getTime();
       const end = new Date(data.plannedEnd).getTime();
+      return !Number.isNaN(start) && !Number.isNaN(end);
+    },
+    {
+      message: 'Invalid phase start or end date',
+      path: ['plannedStart'],
+    }
+  )
+  .refine(
+    (data) => {
+      const start = new Date(data.plannedStart).getTime();
+      const end = new Date(data.plannedEnd).getTime();
       return end >= start;
     },
     {
-      message: 'Planned end date cannot precede planned start date',
+      message: 'End date cannot be earlier than start date.',
       path: ['plannedEnd'],
     }
   );
@@ -269,10 +294,21 @@ export const ProjectCreateSchema = z
     (data) => {
       const start = new Date(data.startDate).getTime();
       const end = new Date(data.endDate).getTime();
+      return !Number.isNaN(start) && !Number.isNaN(end);
+    },
+    {
+      message: 'Invalid project start or end date',
+      path: ['startDate'],
+    }
+  )
+  .refine(
+    (data) => {
+      const start = new Date(data.startDate).getTime();
+      const end = new Date(data.endDate).getTime();
       return end >= start;
     },
     {
-      message: 'Project end date cannot precede start date',
+      message: 'End date cannot be earlier than start date.',
       path: ['endDate'],
     }
   );
@@ -290,6 +326,21 @@ export const ProjectCharterUpdateSchema = z
   })
   .refine(
     (data) => {
+      if (data.startDate !== undefined && Number.isNaN(new Date(data.startDate).getTime())) {
+        return false;
+      }
+      if (data.endDate !== undefined && Number.isNaN(new Date(data.endDate).getTime())) {
+        return false;
+      }
+      return true;
+    },
+    {
+      message: 'Invalid project start or end date',
+      path: ['startDate'],
+    }
+  )
+  .refine(
+    (data) => {
       if (data.startDate && data.endDate) {
         const start = new Date(data.startDate).getTime();
         const end = new Date(data.endDate).getTime();
@@ -298,7 +349,7 @@ export const ProjectCharterUpdateSchema = z
       return true;
     },
     {
-      message: 'Project end date cannot precede start date',
+      message: 'End date cannot be earlier than start date.',
       path: ['endDate'],
     }
   );

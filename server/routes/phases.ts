@@ -121,13 +121,25 @@ router.patch('/phases/:id', requireAuth, async (req: AuthRequest, res: Response)
       updateData.name = name;
     }
 
-    if (plannedStart) updateData.plannedStart = new Date(plannedStart);
-    if (plannedEnd) updateData.plannedEnd = new Date(plannedEnd);
-
-    if (updateData.plannedStart && updateData.plannedEnd) {
-      if (new Date(updateData.plannedEnd).getTime() < new Date(updateData.plannedStart).getTime()) {
-        return res.status(400).json({ error: 'Planned end date cannot precede planned start date.' });
+    if (plannedStart !== undefined) {
+      const parsedStart = new Date(plannedStart);
+      if (Number.isNaN(parsedStart.getTime())) {
+        return res.status(400).json({ error: 'Invalid planned start date.' });
       }
+      updateData.plannedStart = parsedStart;
+    }
+    if (plannedEnd !== undefined) {
+      const parsedEnd = new Date(plannedEnd);
+      if (Number.isNaN(parsedEnd.getTime())) {
+        return res.status(400).json({ error: 'Invalid planned end date.' });
+      }
+      updateData.plannedEnd = parsedEnd;
+    }
+
+    const effectiveStart = updateData.plannedStart ?? phase.plannedStart;
+    const effectiveEnd = updateData.plannedEnd ?? phase.plannedEnd;
+    if (effectiveEnd.getTime() < effectiveStart.getTime()) {
+      return res.status(400).json({ error: 'End date cannot be earlier than start date.' });
     }
 
     const updated = await prisma.phase.update({

@@ -59,6 +59,7 @@ const taskListSelect = {
   id: true,
   phaseId: true,
   title: true,
+  description: true,
   assigneeId: true,
   createdById: true,
   priority: true,
@@ -518,6 +519,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
           data: {
             phaseId: validation.data.phaseId,
             title: validation.data.title,
+            description: validation.data.description ?? null,
             assigneeId: targetAssigneeId,
             createdById: ctx.userId,
             priority: validation.data.priority,
@@ -825,6 +827,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
           data: {
             phaseId: updatedTask.phaseId,
             title: updatedTask.title,
+            description: updatedTask.description,
             assigneeId: extraAssigneeId,
             createdById: updatedTask.createdById ?? ctx.userId,
             priority: updatedTask.priority,
@@ -1415,6 +1418,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
     interface PreparedRow {
       rowIndex: number;
       title: string;
+      description: string | null;
       priority: 'Low' | 'Normal' | 'High';
       startDt: Date;
       endDt: Date;
@@ -1518,6 +1522,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       preparedRows.push({
         rowIndex: i,
         title: item.title,
+        description: item.description ?? null,
         priority: item.priority || 'Normal',
         startDt,
         endDt,
@@ -1553,6 +1558,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
             data: {
               phaseId: phase.id,
               title: row.title,
+              description: row.description,
               assigneeId: targetAssigneeId,
               createdById: ctx.userId,
               priority: row.priority,

@@ -209,6 +209,7 @@ model Task {
   id             String         @id @default(cuid())
   phaseId        String
   title          String
+  description    String?
   assigneeId     String?
   createdById    String?
   priority       String         @default("Normal")
