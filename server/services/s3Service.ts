@@ -247,7 +247,23 @@ export async function uploadToS3(params: {
 export async function getFromS3(key: string): Promise<{ buffer: Buffer; contentType: string }> {
   // If key is a full URL (Cloudinary secure_url)
   if (key.startsWith('http://') || key.startsWith('https://')) {
-    const response = await fetch(key);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(key);
+    } catch {
+      throw new Error('Invalid remote storage URL');
+    }
+    const extraHosts = (process.env.ALLOWED_EXTERNAL_ASSET_HOSTS || '')
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    const allowedHosts = new Set(['res.cloudinary.com', ...extraHosts]);
+    const hostname = parsedUrl.hostname.toLowerCase();
+    if (parsedUrl.protocol !== 'https:' || !allowedHosts.has(hostname)) {
+      throw new Error('Blocked remote storage URL host');
+    }
+
+    const response = await fetch(parsedUrl.toString());
     if (!response.ok) {
       throw new Error(`Failed to retrieve file from remote storage (HTTP ${response.status})`);
     }

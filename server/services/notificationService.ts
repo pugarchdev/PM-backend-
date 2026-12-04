@@ -18,6 +18,7 @@ export type NotificationType =
   | 'milestone_movement';
 
 export interface CreateNotificationParams {
+  companyId?: number;
   userId: string;
   projectId?: string;
   title: string;
@@ -45,8 +46,22 @@ export async function createNotification(params: CreateNotificationParams) {
     : PUSH_NOTIFICATION_TYPES.has(params.type);
 
   try {
+    let resolvedCompanyId = params.companyId;
+    if (!resolvedCompanyId) {
+      const targetUser = await prisma.user.findUnique({
+        where: { id: params.userId },
+        select: { companyId: true },
+      });
+      resolvedCompanyId = targetUser?.companyId ?? undefined;
+    }
+
+    if (!resolvedCompanyId) {
+      return null;
+    }
+
     const notification = await prisma.notification.create({
       data: {
+        companyId: resolvedCompanyId,
         userId: params.userId,
         projectId: params.projectId,
         title: params.title,

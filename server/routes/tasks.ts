@@ -12,6 +12,7 @@ import {
 } from '../services/authorizationService.js';
 import { createNotification } from '../services/notificationService.js';
 import { sendTaskAssignmentEmail } from '../services/emailService.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 function computeEffectivePlannedHours(
   plannedStart: Date,
@@ -53,6 +54,7 @@ function resolveEffectiveRank(user: { role?: string | null; roleDefinition?: { r
 }
 
 const router = Router();
+router.use(requireTenantContext);
 
 // Lean task select projections for optimal query performance
 const taskListSelect = {
@@ -122,7 +124,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, phaseId, assigneeId, scope, state, priority, hasRiskFlag, search, sortBy, sortOrder } = req.query;
 
-    const where: any = {};
+    const where: any = { companyId: req.tenantId! };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -227,7 +229,7 @@ router.get('/summary', async (req: AuthRequest, res: Response) => {
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, assigneeId, scope } = req.query;
 
-    const where: any = {};
+    const where: any = { companyId: req.tenantId! };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -314,8 +316,8 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
 
     const ctx = await getUserHierarchyContext(user.id);
 
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       select: {
         id: true,
         phaseId: true,
@@ -400,8 +402,8 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
     // Check if there is a blocking task dependency
     let blockingTask = null;
     if (task.dependsOn) {
-      blockingTask = await prisma.task.findUnique({
-        where: { id: task.dependsOn },
+      blockingTask = await prisma.task.findFirst({
+        where: { id: task.dependsOn, companyId: req.tenantId! },
         select: { id: true, title: true, state: true },
       });
     }
@@ -426,13 +428,14 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: validation.error.issues[0]?.message || 'Invalid input' });
     }
 
-    const phase = await prisma.phase.findUnique({
-      where: { id: validation.data.phaseId },
+    const companyId = req.tenantId!;
+    const phase = await prisma.phase.findFirst({
+      where: { id: validation.data.phaseId, project: { companyId } },
       include: { project: true },
     });
 
     if (!phase) {
-      return res.status(400).json({ error: 'Phase does not exist.' });
+      return res.status(404).json({ error: 'Phase does not exist.' });
     }
 
     // Verify project authorization
@@ -491,10 +494,19 @@ router.post('/', async (req: AuthRequest, res: Response) => {
 
     const nonNullAssigneeIds = targetAssigneeIds.filter((id): id is string => Boolean(id));
     if (nonNullAssigneeIds.length > 0) {
+      const validAssignees = await prisma.user.findMany({
+        where: { id: { in: nonNullAssigneeIds }, companyId, deletedAt: null },
+        select: { id: true },
+      });
+      if (validAssignees.length !== nonNullAssigneeIds.length) {
+        return res.status(400).json({ error: 'One or more assignees do not belong to this company.' });
+      }
+
       const now = new Date();
 
       const activeLeave = await prisma.leaveRequest.findFirst({
         where: {
+          companyId,
           requestedBy: { in: nonNullAssigneeIds },
           status: 'Approved',
           OR: [
@@ -512,11 +524,26 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       }
     }
 
+    if (validation.data.dependsOn) {
+      const depTask = await prisma.task.findFirst({
+        where: {
+          id: validation.data.dependsOn,
+          companyId,
+          phase: { projectId: phase.projectId },
+        },
+        select: { id: true },
+      });
+      if (!depTask) {
+        return res.status(400).json({ error: 'Blocking dependency task does not exist in this project.' });
+      }
+    }
+
     const createdTasks = await prisma.$transaction(async (tx) => {
       const created: any[] = [];
       for (const targetAssigneeId of targetAssigneeIds) {
         const t = await tx.task.create({
           data: {
+            companyId,
             phaseId: validation.data.phaseId,
             title: validation.data.title,
             description: validation.data.description ?? null,
@@ -585,6 +612,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     for (const t of assignedTasks) {
       try {
         await createNotification({
+          companyId,
           userId: t.assigneeId!,
           projectId: phase.projectId,
           title: 'New Task Assigned',
@@ -652,6 +680,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
           const memberRank = resolveEffectiveRank(memberUser);
           if (memberRank < ctx.roleRank) {
             await createNotification({
+              companyId,
               userId: memberId,
               projectId: phase.projectId,
               title: 'New Self-Assigned Task',
@@ -686,8 +715,8 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -702,6 +731,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const companyId = req.tenantId!;
     const validation = TaskUpdateSchema.safeParse(req.body);
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || 'Invalid input' });
@@ -723,10 +753,45 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       : undefined;
 
     const data: any = { ...rawData };
+    delete data.companyId;
     delete data.startDate;
     delete data.endDate;
     delete data.dueDate;
     delete data.assigneeIds;
+
+    let effectiveProjectId = task.phase.projectId;
+    if (data.phaseId && data.phaseId !== task.phaseId) {
+      const targetPhase = await prisma.phase.findFirst({
+        where: { id: String(data.phaseId), project: { companyId } },
+        select: { id: true, projectId: true },
+      });
+      if (!targetPhase) {
+        return res.status(400).json({ error: 'Target phase does not belong to this company.' });
+      }
+      if (targetPhase.projectId !== task.phase.projectId) {
+        return res.status(403).json({ error: 'Moving tasks across projects is not permitted.' });
+      }
+      effectiveProjectId = targetPhase.projectId;
+    }
+
+    if (data.dependsOn !== undefined && data.dependsOn !== null && String(data.dependsOn).trim() !== '') {
+      const depId = String(data.dependsOn).trim();
+      if (depId === task.id) {
+        return res.status(400).json({ error: 'A task cannot depend on itself.' });
+      }
+      const depTask = await prisma.task.findFirst({
+        where: {
+          id: depId,
+          companyId,
+          phase: { projectId: effectiveProjectId },
+        },
+        select: { id: true },
+      });
+      if (!depTask) {
+        return res.status(400).json({ error: 'Blocking dependency task does not exist in this project.' });
+      }
+      data.dependsOn = depId;
+    }
 
     if (incomingAssigneeIds !== undefined) {
       data.assigneeId = incomingAssigneeIds.length > 0 ? incomingAssigneeIds[0] : null;
@@ -770,7 +835,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
 
     // If state change to Completed is attempted here, verify completion rules
     if (data.state === 'Completed' && task.state !== 'Completed') {
-      const completionCheck = await verifyTaskCompletion(task.id);
+      const completionCheck = await verifyTaskCompletion(task.id, companyId);
       if (!completionCheck.allowed) {
         return res.status(400).json({ error: completionCheck.reason });
       }
@@ -784,12 +849,21 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
           : [];
 
     if (allTargetAssigneeIds.length > 0) {
+      const validAssignees = await prisma.user.findMany({
+        where: { id: { in: allTargetAssigneeIds }, companyId, deletedAt: null },
+        select: { id: true },
+      });
+      if (validAssignees.length !== allTargetAssigneeIds.length) {
+        return res.status(400).json({ error: 'One or more assignees do not belong to this company.' });
+      }
+
       const now = new Date();
       const taskStart = data.plannedStart ? new Date(data.plannedStart) : task.plannedStart;
       const taskEnd = data.plannedEnd ? new Date(data.plannedEnd) : task.plannedEnd;
 
       const activeLeave = await prisma.leaveRequest.findFirst({
         where: {
+          companyId,
           requestedBy: { in: allTargetAssigneeIds },
           status: 'Approved',
           OR: [
@@ -825,6 +899,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       for (const extraAssigneeId of extraAssigneeIds) {
         const created = await tx.task.create({
           data: {
+            companyId,
             phaseId: updatedTask.phaseId,
             title: updatedTask.title,
             description: updatedTask.description,
@@ -877,7 +952,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
 });
 
 // Helper for task completion validation
-async function verifyTaskCompletion(taskId: string): Promise<{ allowed: boolean; reason?: string }> {
+async function verifyTaskCompletion(taskId: string, companyId: number): Promise<{ allowed: boolean; reason?: string }> {
   // 1. Mandatory Quality Checks
   const incompleteChecks = await prisma.qualityCheck.findMany({
     where: {
@@ -896,13 +971,13 @@ async function verifyTaskCompletion(taskId: string): Promise<{ allowed: boolean;
   }
 
   // 2. Blocking dependency
-  const task = await prisma.task.findUnique({
-    where: { id: taskId },
+  const task = await prisma.task.findFirst({
+    where: { id: taskId, companyId },
   });
 
   if (task?.dependsOn) {
-    const blockingTask = await prisma.task.findUnique({
-      where: { id: task.dependsOn },
+    const blockingTask = await prisma.task.findFirst({
+      where: { id: task.dependsOn, companyId },
     });
 
     if (blockingTask && blockingTask.state !== 'Completed') {
@@ -930,8 +1005,8 @@ router.post('/:id/state', async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'Invalid task state' });
     }
 
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -948,7 +1023,7 @@ router.post('/:id/state', async (req: AuthRequest, res: Response) => {
 
     // Strict completion rule enforcement
     if (state === 'Completed') {
-      const check = await verifyTaskCompletion(task.id);
+      const check = await verifyTaskCompletion(task.id, req.tenantId!);
       if (!check.allowed) {
         return res.status(400).json({ error: check.reason });
       }
@@ -979,8 +1054,8 @@ router.post('/:id/daily-toggle', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -1025,7 +1100,7 @@ router.post('/:id/daily-toggle', async (req: AuthRequest, res: Response) => {
     let nextState = task.state;
     if (!alreadyDone) {
       if (nextDates.length >= totalDays) {
-        const check = await verifyTaskCompletion(task.id);
+        const check = await verifyTaskCompletion(task.id, req.tenantId!);
         if (check.allowed) nextState = 'Completed';
         else if (task.state === 'Not started') nextState = 'In progress';
       } else if (task.state === 'Not started') {
@@ -1066,8 +1141,8 @@ router.post('/:id/risk-flag', async (req: AuthRequest, res: Response) => {
 
     const ctx = await getUserHierarchyContext(user.id);
     const { reason, severity = 'Medium' } = req.body;
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -1136,8 +1211,8 @@ router.delete('/:id/risk-flag', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -1182,8 +1257,8 @@ router.post('/:id/quality-checks', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -1225,8 +1300,8 @@ router.post('/quality-checks/:id/toggle', async (req: AuthRequest, res: Response
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const check = await prisma.qualityCheck.findUnique({
-      where: { id: req.params.id },
+    const check = await prisma.qualityCheck.findFirst({
+      where: { id: req.params.id, task: { companyId: req.tenantId! } },
       include: { task: { include: { phase: { include: { project: true } } } } },
     });
 
@@ -1267,8 +1342,8 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { phase: { include: { project: true } } },
     });
 
@@ -1285,7 +1360,7 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
 
     // If other tasks depend on this task, clear their dependsOn
     await prisma.task.updateMany({
-      where: { dependsOn: task.id },
+      where: { dependsOn: task.id, companyId: req.tenantId! },
       data: { dependsOn: null },
     });
 
@@ -1333,11 +1408,12 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    const companyId = req.tenantId!;
     const { projectId, phaseId } = req.params;
     const ctx = await getUserHierarchyContext(user.id);
 
     const phase = await prisma.phase.findFirst({
-      where: { id: phaseId, projectId },
+      where: { id: phaseId, projectId, project: { companyId } },
       include: {
         project: {
           include: {
@@ -1395,6 +1471,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       referencedArray.length > 0
         ? prisma.user.findMany({
             where: {
+              companyId,
               id: { in: referencedArray },
               deletedAt: null,
               isSignupCompleted: true,
@@ -1405,6 +1482,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       referencedArray.length > 0
         ? prisma.leaveRequest.findMany({
             where: {
+              companyId,
               requestedBy: { in: referencedArray },
               status: 'Approved',
             },
@@ -1534,10 +1612,48 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       });
     }
 
+    const requestedDepIds = Array.from(
+      new Set(
+        preparedRows
+          .map((r) => r.dependsOn)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      )
+    );
+    if (requestedDepIds.length > 0) {
+      const validDeps = await prisma.task.findMany({
+        where: {
+          id: { in: requestedDepIds },
+          companyId,
+          phase: { projectId: phase.projectId },
+        },
+        select: { id: true },
+      });
+      const validDepSet = new Set(validDeps.map((d) => d.id));
+      for (const row of preparedRows) {
+        if (row.dependsOn && !validDepSet.has(row.dependsOn)) {
+          rowErrors.push({
+            rowIndex: row.rowIndex,
+            title: row.title,
+            error: 'Blocking dependency task does not exist in this project.',
+          });
+        }
+      }
+    }
+
     if (rowErrors.length > 0) {
       return res.status(400).json({
         error: `Validation failed on ${rowErrors.length} task row(s).`,
         rowErrors,
+      });
+    }
+
+    const totalPlannedCreations = preparedRows.reduce(
+      (sum, row) => sum + row.targetAssigneeIds.length,
+      0
+    );
+    if (totalPlannedCreations > 25) {
+      return res.status(400).json({
+        error: 'Bulk request exceeds the maximum limit of 25 tasks.',
       });
     }
 
@@ -1556,6 +1672,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
         for (const targetAssigneeId of row.targetAssigneeIds) {
           const t = await tx.task.create({
             data: {
+              companyId,
               phaseId: phase.id,
               title: row.title,
               description: row.description,
@@ -1624,6 +1741,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
     for (const t of assignedTasks) {
       try {
         await createNotification({
+          companyId,
           userId: t.assigneeId!,
           projectId: phase.projectId,
           title: 'New Task Assigned',

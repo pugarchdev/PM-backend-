@@ -1,10 +1,17 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
-import { AuthRequest, requireAuth, requireCanManageUsers } from '../auth.js';
+import {
+  AuthRequest,
+  requireAuth,
+  requireCanManageUsers,
+  invalidateAuthCacheForCompany,
+} from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { getUserHierarchyContext } from '../services/authorizationService.js';
 import { canManageTargetRank, isUnrestrictedUser } from '../services/permissionService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 /**
  * GET /api/roles
@@ -14,6 +21,7 @@ const router = Router();
 router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const roles = await prisma.role.findMany({
+      where: { companyId: req.tenantId!, isSuperAdmin: false },
       orderBy: [{ rank: 'asc' }, { name: 'asc' }],
       include: {
         _count: {
@@ -48,18 +56,19 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
 router.get('/hierarchy', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    if (!isUnrestrictedUser(user) && user.role !== 'CEO') {
-      return res.status(403).json({ error: 'Forbidden: Access to organizational hierarchy is restricted to CEO.' });
+    if (!isUnrestrictedUser(user) && !user.isExecutive) {
+      return res.status(403).json({ error: 'Forbidden: Access to organizational hierarchy is restricted to executives.' });
     }
 
     const ctx = await getUserHierarchyContext(user.id);
 
     const roles = await prisma.role.findMany({
+      where: { companyId: req.tenantId!, isSuperAdmin: false },
       orderBy: { rank: 'asc' },
     });
 
     const users = await prisma.user.findMany({
-      where: { isSignupCompleted: true },
+      where: { companyId: req.tenantId!, isSignupCompleted: true, deletedAt: null },
       select: {
         id: true,
         name: true,
@@ -124,17 +133,25 @@ router.post('/', requireAuth, requireCanManageUsers, async (req: AuthRequest, re
     const cleanName = name.trim();
 
     const existing = await prisma.role.findUnique({
-      where: { name: cleanName },
+      where: {
+        companyId_name: {
+          companyId: req.tenantId!,
+          name: cleanName,
+        },
+      },
     });
 
     if (existing) {
-      return res.status(400).json({ error: `A role with name "${cleanName}" already exists.` });
+      return res.status(409).json({ error: `A role with name "${cleanName}" already exists.` });
     }
 
     const newRole = await prisma.role.create({
       data: {
+        companyId: req.tenantId!,
         name: cleanName,
         rank: parsedRank,
+        isSuperAdmin: false,
+        isSystemRole: false,
         isExecutive: Boolean(isExecutive),
         canManageUsers: Boolean(canManageUsers),
         bypassPermissions: Boolean(bypassPermissions),
@@ -159,8 +176,8 @@ router.patch('/:id', requireAuth, requireCanManageUsers, async (req: AuthRequest
     const { id } = req.params;
     const { name, rank, isExecutive, canManageUsers, bypassPermissions, isActive } = req.body;
 
-    const existing = await prisma.role.findUnique({
-      where: { id },
+    const existing = await prisma.role.findFirst({
+      where: { id, companyId: req.tenantId!, isSuperAdmin: false },
     });
 
     if (!existing) {
@@ -184,9 +201,11 @@ router.patch('/:id', requireAuth, requireCanManageUsers, async (req: AuthRequest
         return res.status(400).json({ error: 'Role name must be at least 2 characters.' });
       }
       if (cleanName !== existing.name) {
-        const nameConflict = await prisma.role.findUnique({ where: { name: cleanName } });
+        const nameConflict = await prisma.role.findUnique({
+          where: { companyId_name: { companyId: req.tenantId!, name: cleanName } },
+        });
         if (nameConflict) {
-          return res.status(400).json({ error: `A role with name "${cleanName}" already exists.` });
+          return res.status(409).json({ error: `A role with name "${cleanName}" already exists.` });
         }
         updateData.name = cleanName;
       }
@@ -230,10 +249,12 @@ router.patch('/:id', requireAuth, requireCanManageUsers, async (req: AuthRequest
     // If role name changed, keep users' role string synchronized for backwards compatibility
     if (updateData.name && updateData.name !== existing.name) {
       await prisma.user.updateMany({
-        where: { roleId: id },
+        where: { roleId: id, companyId: req.tenantId! },
         data: { role: updateData.name },
       });
     }
+
+    invalidateAuthCacheForCompany(req.tenantId!);
 
     res.json(updated);
   } catch (error: any) {
@@ -250,13 +271,21 @@ router.delete('/:id', requireAuth, requireCanManageUsers, async (req: AuthReques
   try {
     const { id } = req.params;
 
-    const role = await prisma.role.findUnique({
-      where: { id },
-      include: { _count: { select: { users: true } } },
+    const role = await prisma.role.findFirst({
+      where: { id, companyId: req.tenantId!, isSuperAdmin: false },
+      include: {
+        _count: {
+          select: { users: { where: { deletedAt: null } } },
+        },
+      },
     });
 
     if (!role) {
       return res.status(404).json({ error: 'Role not found' });
+    }
+
+    if (role.isSystemRole) {
+      return res.status(400).json({ error: 'Cannot delete a system role.' });
     }
 
     if (!isUnrestrictedUser(req.user) && (role.bypassPermissions || role.isExecutive)) {
@@ -267,19 +296,14 @@ router.delete('/:id', requireAuth, requireCanManageUsers, async (req: AuthReques
       return res.status(403).json({ error: 'Forbidden: Cannot delete a role at or above your hierarchy rank.' });
     }
 
-    // If users are assigned to this role, do not hard-delete; deactivate it instead
     if (role._count.users > 0) {
-      const deactivated = await prisma.role.update({
-        where: { id },
-        data: { isActive: false },
-      });
-      return res.json({
-        message: `Role "${role.name}" has ${role._count.users} assigned user(s) and has been deactivated.`,
-        role: deactivated,
+      return res.status(400).json({
+        error: `Cannot delete role "${role.name}" because it has ${role._count.users} active assigned user(s).`,
       });
     }
 
     await prisma.role.delete({ where: { id } });
+    invalidateAuthCacheForCompany(req.tenantId!);
     res.json({ message: `Role "${role.name}" removed successfully.` });
   } catch (error: any) {
     console.error('Failed to delete role:', error);

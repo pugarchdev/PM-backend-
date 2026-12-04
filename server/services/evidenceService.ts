@@ -221,27 +221,29 @@ export function validateEvidenceFile(file: Express.Multer.File): EvidenceValidat
 /**
  * Sanitizes original filename and generates a cryptographically safe storage key.
  */
-export function generateEvidenceStorageKey(projectId: string, originalName: string, ext: string): string {
+export function generateEvidenceStorageKey(tenantId: number, projectId: string, originalName: string, ext: string): string {
   const baseName = path.basename(originalName, path.extname(originalName))
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .substring(0, 50);
 
+  const safeTenantId = String(tenantId).replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeProjectId = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const uniqueToken = crypto.randomUUID();
   const timestamp = Date.now();
 
-  return `evidence/issues/${safeProjectId}/${timestamp}-${uniqueToken}-${baseName}.${ext}`;
+  return `tenants/${safeTenantId}/issues/${safeProjectId}/${timestamp}-${uniqueToken}-${baseName}.${ext}`;
 }
 
 /**
  * Stores an evidence attachment using the project's storage architecture (S3 with local fallback).
  */
 export async function storeEvidenceAttachment(params: {
+  tenantId: number;
   projectId: string;
   file: Express.Multer.File;
   validation: EvidenceValidationResult;
 }): Promise<{ s3Key: string; s3Bucket: string }> {
-  const s3Key = generateEvidenceStorageKey(params.projectId, params.file.originalname, params.validation.extension);
+  const s3Key = generateEvidenceStorageKey(params.tenantId, params.projectId, params.file.originalname, params.validation.extension);
 
   return await uploadToS3({
     key: s3Key,

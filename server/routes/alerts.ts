@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 import { getUserHierarchyContext, getVisibleWorkloadUserIds } from '../services/authorizationService.js';
 import {
@@ -11,6 +12,7 @@ import {
 } from '../../lib/calculations.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 interface CachedAlerts {
   data: any;
@@ -19,9 +21,15 @@ interface CachedAlerts {
 const alertsCache = new Map<string, CachedAlerts>();
 const inflightAlerts = new Map<string, Promise<any>>();
 
-export function clearAlertsCache(userId?: string) {
-  if (userId) {
-    alertsCache.delete(userId);
+export function clearAlertsCache(userId?: string, companyId?: number) {
+  if (userId && companyId) {
+    alertsCache.delete(`${companyId}:${userId}`);
+  } else if (userId) {
+    for (const key of alertsCache.keys()) {
+      if (key.endsWith(`:${userId}`)) {
+        alertsCache.delete(key);
+      }
+    }
   } else {
     alertsCache.clear();
   }
@@ -35,18 +43,20 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    const cacheKey = `${req.tenantId!}:${user.id}`;
     const now = Date.now();
-    const cached = alertsCache.get(user.id);
+    const cached = alertsCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       return res.json(cached.data);
     }
 
-    if (inflightAlerts.has(user.id)) {
-      const data = await inflightAlerts.get(user.id)!;
+    if (inflightAlerts.has(cacheKey)) {
+      const data = await inflightAlerts.get(cacheKey)!;
       return res.json(data);
     }
 
     const compilePromise = (async () => {
+      const companyId = req.tenantId!;
       const ctx = await getUserHierarchyContext(user.id);
       const visibleProjectIds = ctx.authorizedProjectIds;
 
@@ -59,7 +69,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       ] = await Promise.all([
         // 1. Direct Notifications for user
         prisma.notification.findMany({
-          where: { userId: user.id },
+          where: { companyId, userId: user.id },
           orderBy: { createdAt: 'desc' },
           take: 20,
         }),
@@ -69,6 +79,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
             mandatory: true,
             checkedAt: null,
             task: {
+              companyId,
               assigneeId: user.id,
               state: { not: 'Completed' },
             },
@@ -83,7 +94,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
         }),
         // 3. Consolidated projects query containing tasks, phases, issues, risks, and memberships
         prisma.project.findMany({
-          where: { id: { in: visibleProjectIds } },
+          where: { companyId, id: { in: visibleProjectIds } },
           include: {
             owner: {
               select: {
@@ -446,6 +457,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     // 11. Workload summary calculation
     const workloadAllocations = await prisma.allocation.findMany({
       where: {
+        companyId,
         userId: { in: visibleWorkloadUserIds },
         weekStartDate: new Date('2026-09-14T00:00:00Z'),
         ...(ctx.isExecutive ? {} : { projectId: { in: visibleProjectIds } }),
@@ -531,16 +543,16 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       };
     })();
 
-    inflightAlerts.set(user.id, compilePromise);
+    inflightAlerts.set(cacheKey, compilePromise);
     try {
       const data = await compilePromise;
-      alertsCache.set(user.id, {
+      alertsCache.set(cacheKey, {
         data,
         expiresAt: Date.now() + 15_000, // 15s TTL
       });
       res.json(data);
     } finally {
-      inflightAlerts.delete(user.id);
+      inflightAlerts.delete(cacheKey);
     }
   } catch (error: any) {
     console.error('Failed to compile alerts:', error);
@@ -556,6 +568,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    const companyId = req.tenantId!;
     const ctx = await getUserHierarchyContext(user.id);
     const visibleProjectIds = ctx.authorizedProjectIds;
 
@@ -568,6 +581,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
     ] = await Promise.all([
       prisma.issue.count({
         where: {
+          companyId,
           projectId: { in: visibleProjectIds },
           severity: 'Critical',
           state: { not: 'Closed' },
@@ -575,6 +589,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
       }),
       prisma.risk.count({
         where: {
+          project: { companyId },
           projectId: { in: visibleProjectIds },
           severity: 'High',
           closedAt: null,
@@ -582,6 +597,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
       }),
       prisma.task.count({
         where: {
+          companyId,
           hasRiskFlag: true,
           phase: { projectId: { in: visibleProjectIds } },
           state: { not: 'Completed' },
@@ -589,6 +605,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
       }),
       prisma.task.count({
         where: {
+          companyId,
           state: 'Blocked',
           phase: { projectId: { in: visibleProjectIds } },
         },
@@ -598,6 +615,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
           mandatory: true,
           checkedAt: null,
           task: {
+            companyId,
             assigneeId: user.id,
             state: { not: 'Completed' },
           },
@@ -631,7 +649,7 @@ router.post('/notifications/:id/read', async (req: AuthRequest, res: Response) =
     }
 
     const notification = await prisma.notification.findFirst({
-      where: { id: req.params.id, userId: user.id },
+      where: { id: req.params.id, companyId: req.tenantId!, userId: user.id },
     });
 
     if (!notification) {

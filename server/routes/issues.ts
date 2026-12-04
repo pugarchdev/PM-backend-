@@ -14,10 +14,14 @@ import {
   MAX_EVIDENCE_ATTACHMENTS,
 } from '../services/evidenceService.js';
 import { deleteFromS3 } from '../services/s3Service.js';
+import { requireTenantContext } from '../middleware/tenant.js';
+import { fileUploadLimiter } from '../utils/rateLimiters.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 async function validateIssueSubProjectAndAssignee(
+  companyId: number,
   projectId: string,
   projectOwnerId: string,
   subProjectId?: string | null,
@@ -27,7 +31,7 @@ async function validateIssueSubProjectAndAssignee(
 
   if (subProjectId) {
     const sp = await prisma.subProject.findFirst({
-      where: { id: subProjectId, projectId },
+      where: { id: subProjectId, projectId, project: { companyId } },
       select: { id: true, name: true },
     });
     if (!sp) {
@@ -37,8 +41,8 @@ async function validateIssueSubProjectAndAssignee(
   }
 
   if (assigneeId) {
-    const targetUser = await prisma.user.findUnique({
-      where: { id: assigneeId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: assigneeId, companyId },
       select: { id: true, deletedAt: true },
     });
     if (!targetUser || targetUser.deletedAt !== null) {
@@ -80,7 +84,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId } = req.query;
-    const where: any = {};
+    const where: any = { companyId: req.tenantId! };
 
     if (projectId && projectId !== 'ALL') {
       const pId = String(projectId);
@@ -158,7 +162,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
       sortBy = 'raisedAt',
       sortOrder = 'desc',
     } = req.query;
-    const where: any = {};
+    const where: any = { companyId: req.tenantId! };
 
     if (projectId && projectId !== 'ALL') {
       const pId = String(projectId);
@@ -290,7 +294,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
 });
 
 // POST /api/issues - Raise issue with steps to reproduce and evidence attachments
-router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS), async (req: AuthRequest, res: Response) => {
+router.post('/', requireAuth, fileUploadLimiter, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS), async (req: AuthRequest, res: Response) => {
   const uploadedS3Keys: string[] = [];
 
   try {
@@ -309,12 +313,13 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
       });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: validation.data.projectId },
+    const companyId = req.tenantId!;
+    const project = await prisma.project.findFirst({
+      where: { id: validation.data.projectId, companyId },
     });
 
     if (!project) {
-      return res.status(400).json({ error: 'Project not found' });
+      return res.status(404).json({ error: 'Project not found' });
     }
 
     const ctx = await getUserHierarchyContext(user.id);
@@ -323,6 +328,7 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
     }
 
     const refCheck = await validateIssueSubProjectAndAssignee(
+      companyId,
       project.id,
       project.ownerId,
       validation.data.subProjectId,
@@ -330,6 +336,16 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
     );
     if (refCheck.error) {
       return res.status(400).json({ error: refCheck.error });
+    }
+
+    if (validation.data.taskId) {
+      const targetTask = await prisma.task.findFirst({
+        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        select: { id: true },
+      });
+      if (!targetTask) {
+        return res.status(400).json({ error: 'Selected task does not belong to this project.' });
+      }
     }
 
     // Process and validate evidence files if present
@@ -359,6 +375,7 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
 
     for (const item of validatedFilesData) {
       const uploadResult = await storeEvidenceAttachment({
+        tenantId: companyId,
         projectId: project.id,
         file: item.file,
         validation: item.validation,
@@ -378,6 +395,7 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
     // Persist Issue and attachments transactionally
     const issue = await prisma.issue.create({
       data: {
+        companyId,
         projectId: validation.data.projectId,
         subProjectId: validation.data.subProjectId ?? null,
         assigneeId: validation.data.assigneeId ?? null,
@@ -415,6 +433,7 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
     if (issue.assigneeId && issue.assigneeId !== user.id) {
       const subLabel = issue.subProject?.name ? ` [${issue.subProject.name}]` : '';
       await createNotification({
+        companyId,
         userId: issue.assigneeId,
         projectId: project.id,
         title: 'Issue Assigned',
@@ -428,15 +447,15 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
     if (issue.severity === 'Critical') {
       const executives = await prisma.user.findMany({
         where: {
-          OR: [
-            { roleDefinition: { isExecutive: true } },
-            { role: 'CEO' },
-          ],
+          companyId,
+          deletedAt: null,
+          roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false },
         },
       });
       for (const exec of executives) {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: exec.id,
             projectId: project.id,
             title: 'CRITICAL ISSUE RAISED',
@@ -451,6 +470,7 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
       if (project.ownerId !== user.id) {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: project.ownerId,
             projectId: project.id,
             title: 'Critical Issue on Your Project',
@@ -477,8 +497,8 @@ router.post('/', requireAuth, upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS)
 router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: {
         project: true,
         subProject: { select: { id: true, name: true, type: true } },
@@ -530,8 +550,8 @@ router.get('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReques
     const { id: issueId, attachmentId } = req.params;
     const download = req.query.download === 'true' || req.query.download === '1';
 
-    const issue = await prisma.issue.findUnique({
-      where: { id: issueId },
+    const issue = await prisma.issue.findFirst({
+      where: { id: issueId, companyId: req.tenantId! },
       include: {
         project: { select: { id: true, ownerId: true } },
         attachments: { where: { id: attachmentId } },
@@ -566,6 +586,7 @@ router.get('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReques
 
     res.setHeader('Content-Type', attachment.mimeType || 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
     const disposition = download ? 'attachment' : 'inline';
     res.setHeader(
       'Content-Disposition',
@@ -583,8 +604,8 @@ router.get('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReques
 router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { project: true },
     });
 
@@ -603,6 +624,7 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     }
 
     const refCheck = await validateIssueSubProjectAndAssignee(
+      req.tenantId!,
       issue.projectId,
       issue.project.ownerId,
       validation.data.subProjectId,
@@ -631,6 +653,7 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     ) {
       const subLabel = updated.subProject?.name ? ` [${updated.subProject.name}]` : '';
       await createNotification({
+        companyId: req.tenantId!,
         userId: validation.data.assigneeId,
         projectId: issue.projectId,
         title: 'Issue Assigned',
@@ -650,8 +673,8 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
 router.post('/:id/close', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { project: true },
     });
 
@@ -689,8 +712,8 @@ router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) 
       });
     }
 
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { project: true },
     });
     if (!issue) {
@@ -725,8 +748,8 @@ router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) 
 router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: {
         attachments: true,
         project: { select: { id: true, ownerId: true } },
@@ -778,8 +801,8 @@ router.delete('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReq
     const user = req.user!;
     const { id: issueId, attachmentId } = req.params;
 
-    const issue = await prisma.issue.findUnique({
-      where: { id: issueId },
+    const issue = await prisma.issue.findFirst({
+      where: { id: issueId, companyId: req.tenantId! },
       include: {
         project: { select: { id: true, ownerId: true } },
       },
@@ -799,7 +822,7 @@ router.delete('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReq
     }
 
     const attachment = await prisma.issueAttachment.findFirst({
-      where: { id: attachmentId, issueId },
+      where: { id: attachmentId, issueId, issue: { companyId: req.tenantId! } },
     });
 
     if (!attachment) {

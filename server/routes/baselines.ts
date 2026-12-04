@@ -1,10 +1,12 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { calculateMilestoneSlippage } from '../../lib/calculations.js';
 import { getUserHierarchyContext, canViewProject, canManageProject, canAccessBudget } from '../services/authorizationService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 function sanitizeBaselineForViewer<T extends { dataSnapshot: string }>(baseline: T, hideFinancials: boolean): T {
   if (!hideFinancials) return baseline;
@@ -31,6 +33,15 @@ router.get('/:id/baselines', requireAuth, async (req: AuthRequest, res: Response
   try {
     const { id: projectId } = req.params;
     const user = req.user!;
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
+      select: { id: true },
+    });
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
     const ctx = await getUserHierarchyContext(user.id);
 
     if (!canViewProject(ctx, projectId)) {
@@ -60,8 +71,8 @@ router.post('/:id/baselines', requireAuth, async (req: AuthRequest, res: Respons
     const { name } = req.body;
 
     // Only Project Owner or CEO can establish a baseline
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
       include: {
         phases: {
           include: {
@@ -193,8 +204,8 @@ router.get('/:id/baselines/compare', requireAuth, async (req: AuthRequest, res: 
       return res.status(403).json({ error: 'You do not have access to view baseline comparison for this project.' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
       include: {
         phases: { include: { tasks: true } },
         milestones: true,

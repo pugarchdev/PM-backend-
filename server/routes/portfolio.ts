@@ -9,8 +9,10 @@ import {
 } from '../../lib/calculations.js';
 
 import { getUserHierarchyContext } from '../services/authorizationService.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/portfolio/summary — Fast lightweight portfolio KPIs
 router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -24,7 +26,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const where: any = {};
+    const where: any = { companyId: req.tenantId! };
     if (!ctx.isExecutive) {
       where.id = { in: ctx.authorizedProjectIds };
     }
@@ -150,7 +152,7 @@ router.get(['/', '/ceo'], requireAuth, async (req: AuthRequest, res: Response) =
       });
     }
 
-    const where: any = {};
+    const where: any = { companyId: req.tenantId! };
     if (!ctx.isExecutive) {
       where.id = { in: ctx.authorizedProjectIds };
     }

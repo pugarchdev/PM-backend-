@@ -25,8 +25,10 @@ import {
 } from '../services/authorizationService.js';
 import { addAutoJoinRoleUsersToProject, getUserPermissionKeys, hasPermission } from '../services/permissionService.js';
 import { createNotification } from '../services/notificationService.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 const ALLOWED_LOGO_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const logoUpload = multer({
@@ -132,10 +134,10 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    // Dynamic hierarchy filtering: executive sees all; non-executive sees authorized projects
+    // Dynamic hierarchy filtering: executive sees all within company; non-executive sees authorized projects
     const whereClause: any = ctx.isExecutive
-      ? {}
-      : { id: { in: ctx.authorizedProjectIds } };
+      ? { companyId: req.tenantId! }
+      : { companyId: req.tenantId!, id: { in: ctx.authorizedProjectIds } };
 
     if (req.query.minimal === 'true') {
       const minimalProjects = await prisma.project.findMany({
@@ -304,13 +306,16 @@ router.post('/', requireAuth, requirePermission('add_project'), async (req: Auth
     const effectivePlannedBudget = hasBudgetAccess ? Number(plannedBudget) : 0;
     const effectiveContingency = hasBudgetAccess ? Number(contingency) : 0;
 
-    // Executive can designate any owner or themselves; others are owner of their chartered projects
+    // Executive can designate any owner in the same company or themselves
     let designatedOwnerId = user.id;
     if (ctx.isExecutive && validation.data.ownerId) {
-      const targetUser = await prisma.user.findUnique({ where: { id: validation.data.ownerId } });
-      if (targetUser) {
-        designatedOwnerId = targetUser.id;
+      const targetUser = await prisma.user.findFirst({
+        where: { id: validation.data.ownerId, companyId: req.tenantId!, deletedAt: null },
+      });
+      if (!targetUser) {
+        return res.status(400).json({ error: 'Designated project owner does not belong to this company.' });
       }
+      designatedOwnerId = targetUser.id;
     }
 
     const start = new Date(startDate);
@@ -319,6 +324,7 @@ router.post('/', requireAuth, requirePermission('add_project'), async (req: Auth
     const project = await prisma.$transaction(async (tx) => {
       const p = await tx.project.create({
         data: {
+          companyId: req.tenantId!,
           name,
           goal,
           sponsor,
@@ -352,8 +358,8 @@ router.post('/', requireAuth, requirePermission('add_project'), async (req: Auth
         });
       }
 
-      // Automatically add users with auto-join roles to the project
-      await addAutoJoinRoleUsersToProject(tx, p.id);
+      // Automatically add users with auto-join roles in this company to the project
+      await addAutoJoinRoleUsersToProject(tx, p.id, req.tenantId!);
 
       // Create initial sub-projects if provided (deduplicated case-insensitively)
       if (subProjects && subProjects.length > 0) {
@@ -425,7 +431,7 @@ router.post('/logo', requireAuth, fileUploadLimiter, async (req: AuthRequest, re
     const canAdd = await hasPermission(user, 'add_project');
     const ownsProject = ctx.isExecutive || ctx.bypassPermissions || canAdd
       ? true
-      : (await prisma.project.count({ where: { ownerId: user.id } })) > 0;
+      : (await prisma.project.count({ where: { companyId: req.tenantId!, ownerId: user.id } })) > 0;
 
     if (!ownsProject) {
       return res.status(403).json({ error: 'Forbidden: You are not authorized to upload project logos.' });
@@ -543,8 +549,8 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this project' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: {
         owner: {
           select: {
@@ -664,8 +670,8 @@ router.get('/:id/summary', requireAuth, async (req: AuthRequest, res: Response) 
       return res.status(403).json({ error: 'Forbidden: You do not have access to this project' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       select: {
         id: true,
         name: true,
@@ -770,8 +776,8 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { owner: true },
     });
 
@@ -974,8 +980,8 @@ router.post('/:id/status-override', requireAuth, async (req: AuthRequest, res: R
       return res.status(400).json({ error: validation.error.issues[0]?.message || 'Invalid input' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
 
     if (!project) {
@@ -1028,8 +1034,8 @@ router.delete('/:id/status-override', requireAuth, async (req: AuthRequest, res:
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
 
     if (!project) {
@@ -1065,7 +1071,7 @@ router.get('/:id/members', requireAuth, async (req: AuthRequest, res: Response) 
     }
 
     const memberships = await prisma.projectMembership.findMany({
-      where: { projectId: req.params.id },
+      where: { projectId: req.params.id, project: { companyId: req.tenantId! } },
       include: {
         user: {
           select: {
@@ -1094,8 +1100,8 @@ router.patch('/:id/transfer-ownership', requireAuth, async (req: AuthRequest, re
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: {
         owner: { select: { id: true, name: true, deletedAt: true } },
       },
@@ -1223,8 +1229,8 @@ router.post('/:id/members', requireAuth, async (req: AuthRequest, res: Response)
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
 
     if (!project) {
@@ -1269,7 +1275,7 @@ router.post('/:id/members', requireAuth, async (req: AuthRequest, res: Response)
     const cleanRole = typeof role === 'string' && role.trim() ? role.trim() : 'Member';
 
     const targetUsers = await prisma.user.findMany({
-      where: { id: { in: normalizedIds } },
+      where: { id: { in: normalizedIds }, companyId: req.tenantId! },
       select: { id: true, deletedAt: true, isSignupCompleted: true },
     });
     const targetUserMap = new Map(targetUsers.map((u) => [u.id, u]));
@@ -1369,8 +1375,8 @@ router.get('/:id/member-candidates', requireAuth, async (req: AuthRequest, res: 
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       select: {
         id: true,
         ownerId: true,
@@ -1400,6 +1406,7 @@ router.get('/:id/member-candidates', requireAuth, async (req: AuthRequest, res: 
 
     const candidates = await prisma.user.findMany({
       where: {
+        companyId: req.tenantId!,
         deletedAt: null,
         isSignupCompleted: true,
         id: { notIn: excludedIds },
@@ -1426,8 +1433,8 @@ router.patch('/:id/members/:userId', requireAuth, async (req: AuthRequest, res: 
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
 
     if (!project) {
@@ -1448,8 +1455,8 @@ router.patch('/:id/members/:userId', requireAuth, async (req: AuthRequest, res: 
       return res.status(400).json({ error: 'role is required' });
     }
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       select: { id: true, deletedAt: true },
     });
     if (!targetUser || targetUser.deletedAt) {
@@ -1479,8 +1486,8 @@ router.delete('/:id/members/:userId', requireAuth, async (req: AuthRequest, res:
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
 
     if (!project) {
@@ -1496,8 +1503,8 @@ router.delete('/:id/members/:userId', requireAuth, async (req: AuthRequest, res:
       return res.status(400).json({ error: 'Transfer project ownership before removing the owner.' });
     }
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -1506,8 +1513,6 @@ router.delete('/:id/members/:userId', requireAuth, async (req: AuthRequest, res:
     }
 
     const targetIsLeadership =
-      targetUser.role === 'CEO' ||
-      targetUser.role === 'CTO' ||
       Boolean(targetUser.roleDefinition?.isExecutive) ||
       Boolean(targetUser.roleDefinition?.bypassPermissions) ||
       (targetUser.roleDefinition?.rank !== undefined && targetUser.roleDefinition.rank <= 2) ||
@@ -1544,7 +1549,7 @@ router.get('/:id/sub-projects', requireAuth, async (req: AuthRequest, res: Respo
     }
 
     const subProjects = await prisma.subProject.findMany({
-      where: { projectId: req.params.id },
+      where: { projectId: req.params.id, project: { companyId: req.tenantId! } },
       orderBy: { createdAt: 'asc' },
       include: { _count: { select: { issues: true } } },
     });
@@ -1561,7 +1566,7 @@ router.post('/:id/sub-projects', requireAuth, async (req: AuthRequest, res: Resp
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({ where: { id: req.params.id } });
+    const project = await prisma.project.findFirst({ where: { id: req.params.id, companyId: req.tenantId! } });
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -1611,7 +1616,7 @@ router.patch('/:id/sub-projects/:subProjectId', requireAuth, async (req: AuthReq
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({ where: { id: req.params.id } });
+    const project = await prisma.project.findFirst({ where: { id: req.params.id, companyId: req.tenantId! } });
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -1669,7 +1674,7 @@ router.delete('/:id/sub-projects/:subProjectId', requireAuth, async (req: AuthRe
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({ where: { id: req.params.id } });
+    const project = await prisma.project.findFirst({ where: { id: req.params.id, companyId: req.tenantId! } });
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -1700,8 +1705,8 @@ router.get('/:id/assignable-members', requireAuth, async (req: AuthRequest, res:
       return res.status(403).json({ error: 'Forbidden: You do not have access to view this project.' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       select: {
         ownerId: true,
         memberships: { select: { userId: true } },
@@ -1717,6 +1722,7 @@ router.get('/:id/assignable-members', requireAuth, async (req: AuthRequest, res:
 
     const activeMembers = await prisma.user.findMany({
       where: {
+        companyId: req.tenantId!,
         id: { in: candidateIds },
         deletedAt: null,
         isSignupCompleted: true,

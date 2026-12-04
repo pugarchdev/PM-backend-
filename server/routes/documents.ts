@@ -11,8 +11,10 @@ import {
 } from '../services/s3Service.js';
 import { getUserHierarchyContext, canViewProject } from '../services/authorizationService.js';
 import { fileUploadLimiter } from '../utils/rateLimiters.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
 const SERVERLESS_MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES) || Math.floor(4.5 * 1024 * 1024);
 
 function safeErrorMessage(error: any, fallback: string): string {
@@ -27,29 +29,29 @@ const upload = multer({
   },
 });
 
-// Helper to check user access to project documents
-async function canAccessDocuments(userId: string, userRole: string, projectId: string): Promise<boolean> {
-  const ctx = await getUserHierarchyContext(userId);
-  if (ctx.isExecutive) return true;
-  if (canViewProject(ctx, projectId)) return true;
-
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
+// Helper to check user access to project documents within the same tenant
+async function canAccessDocuments(userId: string, companyId: number, projectId: string): Promise<{ exists: boolean; allowed: boolean }> {
+  const project = await prisma.project.findFirst({
+    where: { id: projectId, companyId },
     select: { ownerId: true },
   });
-  if (!project) return false;
-  if (project.ownerId === userId) return true;
+  if (!project) return { exists: false, allowed: false };
+
+  const ctx = await getUserHierarchyContext(userId);
+  if (ctx.isExecutive) return { exists: true, allowed: true };
+  if (canViewProject(ctx, projectId)) return { exists: true, allowed: true };
+  if (project.ownerId === userId) return { exists: true, allowed: true };
 
   const membership = await prisma.projectMembership.findUnique({
     where: { projectId_userId: { projectId, userId } },
   });
-  if (membership) return true;
+  if (membership) return { exists: true, allowed: true };
 
   // Also allow if they have an assigned task in this project
   const hasTask = await prisma.task.findFirst({
-    where: { assigneeId: userId, phase: { projectId } },
+    where: { companyId, assigneeId: userId, phase: { projectId } },
   });
-  return !!hasTask;
+  return { exists: true, allowed: !!hasTask };
 }
 
 // GET /api/projects/:id/documents — List all documents with versions for a project
@@ -57,14 +59,18 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
   try {
     const { id: projectId } = req.params;
     const user = req.user!;
+    const companyId = req.tenantId!;
     const { search, page, limit } = req.query;
 
-    const hasAccess = await canAccessDocuments(user.id, user.role, projectId);
-    if (!hasAccess) {
+    const access = await canAccessDocuments(user.id, companyId, projectId);
+    if (!access.exists) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    if (!access.allowed) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot access its documents.' });
     }
 
-    const where: any = { projectId };
+    const where: any = { companyId, projectId };
     if (search && typeof search === 'string' && search.trim()) {
       const term = search.trim();
       where.OR = [
@@ -91,7 +97,15 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
       uploader: { select: { id: true, name: true, role: true } },
       versions: {
         orderBy: { version: 'desc' as const },
-        include: {
+        select: {
+          id: true,
+          version: true,
+          fileName: true,
+          fileSize: true,
+          mimeType: true,
+          uploadedBy: true,
+          comment: true,
+          createdAt: true,
           uploader: { select: { id: true, name: true } },
         },
       },
@@ -150,8 +164,12 @@ router.post(
       const file = req.file;
       const { title, description, comment } = req.body;
 
-      const hasAccess = await canAccessDocuments(user.id, user.role, projectId);
-      if (!hasAccess) {
+      const companyId = req.tenantId!;
+      const access = await canAccessDocuments(user.id, companyId, projectId);
+      if (!access.exists) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!access.allowed) {
         return res.status(403).json({ error: 'You are not a member of this project and cannot upload documents.' });
       }
 
@@ -171,7 +189,7 @@ router.post(
       }
 
       const docTitle = title?.trim() || file.originalname;
-      const s3Key = `projects/${projectId}/documents/${Date.now()}_v1_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const s3Key = `tenants/${companyId}/documents/${projectId}/${Date.now()}_v1_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
       // Upload binary to S3 storage
       const s3Result = await uploadToS3({
@@ -183,6 +201,7 @@ router.post(
       // Create Document & DocumentVersion (v1)
       const document = await prisma.document.create({
         data: {
+          companyId,
           projectId,
           title: docTitle,
           description: description?.trim() || null,
@@ -233,8 +252,9 @@ router.post(
       const file = req.file;
       const { comment } = req.body;
 
-      const doc = await prisma.document.findUnique({
-        where: { id: documentId },
+      const companyId = req.tenantId!;
+      const doc = await prisma.document.findFirst({
+        where: { id: documentId, companyId },
         include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
       });
 
@@ -242,8 +262,8 @@ router.post(
         return res.status(404).json({ error: 'Document not found' });
       }
 
-      const hasAccess = await canAccessDocuments(user.id, user.role, doc.projectId);
-      if (!hasAccess) {
+      const access = await canAccessDocuments(user.id, companyId, doc.projectId);
+      if (!access.allowed) {
         return res.status(403).json({ error: 'You are not a member of this project and cannot add new versions.' });
       }
 
@@ -261,7 +281,7 @@ router.post(
       }
 
       const nextVersion = doc.currentVersion + 1;
-      const s3Key = `projects/${doc.projectId}/documents/${Date.now()}_v${nextVersion}_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const s3Key = `tenants/${companyId}/documents/${doc.projectId}/${Date.now()}_v${nextVersion}_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
       const s3Result = await uploadToS3({
         key: s3Key,
@@ -306,8 +326,9 @@ router.get('/documents/:id/download', requireAuth, async (req: AuthRequest, res:
     const versionParam = req.query.version as string;
     const user = req.user!;
 
-    const doc = await prisma.document.findUnique({
-      where: { id: documentId },
+    const companyId = req.tenantId!;
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, companyId },
       include: {
         versions: true,
       },
@@ -317,8 +338,8 @@ router.get('/documents/:id/download', requireAuth, async (req: AuthRequest, res:
       return res.status(404).json({ error: 'Document not found' });
     }
 
-    const hasAccess = await canAccessDocuments(user.id, user.role, doc.projectId);
-    if (!hasAccess) {
+    const access = await canAccessDocuments(user.id, companyId, doc.projectId);
+    if (!access.allowed) {
       return res.status(403).json({ error: 'Unauthorized to download this document.' });
     }
 
@@ -346,6 +367,7 @@ router.get('/documents/:id/download', requireAuth, async (req: AuthRequest, res:
     const disposition = allowInline ? 'inline' : 'attachment';
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Type', safeContentType);
     res.setHeader(
       'Content-Disposition',
@@ -364,8 +386,8 @@ router.delete('/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
     const { id: documentId } = req.params;
     const user = req.user!;
 
-    const doc = await prisma.document.findUnique({
-      where: { id: documentId },
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, companyId: req.tenantId! },
       include: {
         versions: true,
         project: { select: { id: true, ownerId: true } },
@@ -422,8 +444,8 @@ router.delete('/documents/:id/versions/:version', requireAuth, async (req: AuthR
       return res.status(400).json({ error: 'Invalid version number' });
     }
 
-    const doc = await prisma.document.findUnique({
-      where: { id: documentId },
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, companyId: req.tenantId! },
       include: {
         versions: { orderBy: { version: 'desc' } },
         project: { select: { id: true, ownerId: true } },
