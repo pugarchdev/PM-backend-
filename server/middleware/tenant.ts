@@ -52,3 +52,17 @@ export function requireTenantContext(req: AuthRequest, res: Response, next: Next
   req.tenantId = req.user.companyId;
   return next();
 }
+
+/**
+ * Enforces that the Employee Corner module is enabled for the tenant company.
+ * Must run after requireTenantContext.
+ */
+export function requireEmployeeCornerEnabled(req: AuthRequest, res: Response, next: NextFunction) {
+  if (req.user?.company?.employeeCornerEnabled !== true) {
+    return res.status(403).json({
+      error: 'Employee Corner is not enabled for your company.',
+      code: 'FEATURE_DISABLED',
+    });
+  }
+  return next();
+}

@@ -42,6 +42,7 @@ const CreateCompanySchema = z.object({
   contactPhone: z.string().trim().optional().nullable(),
   address: z.string().trim().max(500).optional().nullable(),
   maxUsers: z.number().int().min(1).nullable().optional(),
+  employeeCornerEnabled: z.boolean().optional(),
   adminName: z.string().trim().min(1, 'Admin name is required').max(120),
   adminEmail: z.string().trim().min(1, 'Admin email is required'),
   adminPassword: z.string().min(1, 'Admin password is required'),
@@ -64,6 +65,7 @@ const UpdateCompanySchema = z.object({
   logoUrl: z.string().trim().max(500).optional().nullable(),
   maxUsers: z.number().int().min(1).nullable().optional(),
   status: z.enum(ALLOWED_COMPANY_STATUSES).optional(),
+  employeeCornerEnabled: z.boolean().optional(),
 });
 
 const CreateCompanyAdminSchema = z.object({
@@ -73,20 +75,19 @@ const CreateCompanyAdminSchema = z.object({
   phone: z.string().trim().optional().nullable(),
 });
 
-const SANITIZED_USER_SELECT = {
+const ADMIN_SUMMARY_SELECT = {
   id: true,
-  companyId: true,
   name: true,
   email: true,
-  phone: true,
-  role: true,
-  roleId: true,
-  department: true,
-  avatarUrl: true,
   isSignupCompleted: true,
-  deletedAt: true,
   createdAt: true,
-  updatedAt: true,
+  roleDefinition: {
+    select: {
+      id: true,
+      name: true,
+      isSystemRole: true,
+    },
+  },
 } as const;
 
 // GET /api/super-admin/companies
@@ -225,6 +226,7 @@ router.post('/companies', async (req: AuthRequest, res: Response) => {
           contactPhone: data.contactPhone ? normalizePhone(data.contactPhone) : null,
           address: data.address || null,
           maxUsers: data.maxUsers ?? null,
+          employeeCornerEnabled: data.employeeCornerEnabled ?? true,
         },
       });
 
@@ -241,7 +243,7 @@ router.post('/companies', async (req: AuthRequest, res: Response) => {
           roleId: adminRole.id,
           isSignupCompleted: true,
         },
-        select: SANITIZED_USER_SELECT,
+        select: ADMIN_SUMMARY_SELECT,
       });
 
       return { company, rolesCount: roles.length, admin };
@@ -264,12 +266,6 @@ router.get('/companies/:companyId', async (req: AuthRequest, res: Response) => {
     if (companyId === null) {
       return res.status(400).json({ error: 'Invalid company ID.' });
     }
-    const rawPage = Number.parseInt(String(req.query.page || '1'), 10);
-    const rawLimit = Number.parseInt(String(req.query.limit || '20'), 10);
-
-    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
-    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 20;
-    const skip = (page - 1) * limit;
 
     const company = await prisma.company.findUnique({
       where: { id: companyId },
@@ -279,32 +275,42 @@ router.get('/companies/:companyId', async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: 'Company not found.' });
     }
 
-    const [roles, totalUsers, users, projectCount] = await Promise.all([
+    const [roles, totalUsers, admins, projectCount] = await Promise.all([
       prisma.role.findMany({
         where: { companyId, isSuperAdmin: false },
         orderBy: [{ rank: 'asc' }, { name: 'asc' }],
       }),
       prisma.user.count({ where: { companyId, deletedAt: null } }),
       prisma.user.findMany({
-        where: { companyId, deletedAt: null },
+        where: {
+          companyId,
+          deletedAt: null,
+          roleDefinition: {
+            companyId,
+            isSuperAdmin: false,
+            canManageUsers: true,
+          },
+        },
         orderBy: { createdAt: 'desc' },
-        skip,
-        take: limit,
-        select: SANITIZED_USER_SELECT,
+        select: ADMIN_SUMMARY_SELECT,
       }),
       prisma.project.count({ where: { companyId } }),
     ]);
 
+    const counts = {
+      users: totalUsers,
+      projects: projectCount,
+      roles: roles.length,
+    };
+
     return res.json({
-      company,
-      roles,
-      users: {
-        items: users,
-        total: totalUsers,
-        page,
-        limit,
-        totalPages: Math.max(1, Math.ceil(totalUsers / limit)),
+      company: {
+        ...company,
+        _count: counts,
       },
+      _count: counts,
+      roles,
+      admins,
       projectCount,
     });
   } catch (error) {
@@ -366,13 +372,19 @@ router.patch('/companies/:companyId', async (req: AuthRequest, res: Response) =>
     if (data.logoUrl !== undefined) updatePayload.logoUrl = data.logoUrl || null;
     if (data.maxUsers !== undefined) updatePayload.maxUsers = data.maxUsers;
     if (data.status !== undefined) updatePayload.status = data.status;
+    if (data.employeeCornerEnabled !== undefined) {
+      updatePayload.employeeCornerEnabled = data.employeeCornerEnabled;
+    }
 
     const updated = await prisma.company.update({
       where: { id: companyId },
       data: updatePayload,
     });
 
-    if (data.status !== undefined && data.status !== existing.status) {
+    if (
+      (data.status !== undefined && data.status !== existing.status) ||
+      data.employeeCornerEnabled !== undefined
+    ) {
       invalidateAuthCacheForCompany(companyId);
     }
 
@@ -479,7 +491,7 @@ router.post('/companies/:companyId/admins', async (req: AuthRequest, res: Respon
         roleId: adminRole.id,
         isSignupCompleted: true,
       },
-      select: SANITIZED_USER_SELECT,
+      select: ADMIN_SUMMARY_SELECT,
     });
 
     return res.status(201).json({ admin });

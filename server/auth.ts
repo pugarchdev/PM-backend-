@@ -15,6 +15,7 @@ export interface AuthenticatedCompany {
   slug: string;
   status: string;
   logoUrl: string | null;
+  employeeCornerEnabled: boolean;
 }
 
 export interface AuthenticatedUser {
@@ -296,6 +297,7 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
             slug: user.company.slug,
             status: user.company.status,
             logoUrl: user.company.logoUrl ?? null,
+            employeeCornerEnabled: Boolean(user.company.employeeCornerEnabled),
           }
         : null;
 

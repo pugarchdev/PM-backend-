@@ -214,6 +214,7 @@ router.post("/login", authLoginLimiter, async (req: AuthRequest, res: Response) 
           slug: user.company.slug,
           status: user.company.status,
           logoUrl: user.company.logoUrl ?? null,
+          employeeCornerEnabled: Boolean(user.company.employeeCornerEnabled),
         }
       : null;
 

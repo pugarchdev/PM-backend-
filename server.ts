@@ -15,7 +15,7 @@ import helmet from 'helmet';
 import multer from 'multer';
 
 import { authenticate } from './server/auth.js';
-import { requireTenantContext } from './server/middleware/tenant.js';
+import { requireEmployeeCornerEnabled, requireTenantContext } from './server/middleware/tenant.js';
 import { initSocket, getIO } from './server/socket.js';
 import { isAllowedOrigin } from './server/utils/origins.js';
 import { globalApiLimiter } from './server/utils/rateLimiters.js';
@@ -207,7 +207,7 @@ app.use('/api/projects', requireTenantContext, budgetRouter);
 app.use('/api/portfolio', requireTenantContext, portfolioRouter);
 app.use('/api', requireTenantContext, documentsRouter);
 app.use('/api/leave', requireTenantContext, leaveRouter);
-app.use('/api/employee-corner', requireTenantContext, employeeCornerRouter);
+app.use('/api/employee-corner', requireTenantContext, requireEmployeeCornerEnabled, employeeCornerRouter);
 
 // Global Express error handler
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {

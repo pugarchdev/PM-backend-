@@ -17,8 +17,9 @@ model Company {
   contactPhone      String?
   address           String?
   logoUrl           String?
-  maxUsers          Int?
-  createdAt         DateTime               @default(now())
+  maxUsers              Int?
+  employeeCornerEnabled Boolean                @default(true)
+  createdAt             DateTime               @default(now())
   updatedAt         DateTime               @updatedAt
   users             User[]
   roles             Role[]

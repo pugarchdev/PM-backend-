@@ -13262,7 +13262,7 @@ async function assertCompanySeatCapacity(tx, companyId, slotsNeeded) {
   });
   const maxUsers = companyRow?.maxUsers ?? null;
   if (maxUsers !== null && maxUsers !== void 0 && activeCount + slotsNeeded > maxUsers) {
-    throw new SeatLimitError(`Seat limit reached (${maxUsers} users max for this company).`);
+    throw new SeatLimitError(`Seat limit reached (${maxUsers} users max for your company).`);
   }
   return { maxUsers, activeCount };
 }
