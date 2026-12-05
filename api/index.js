@@ -92,6 +92,7 @@ async function getUserHierarchyContext(userId) {
       if (!user) {
         throw new Error(`User not found: ${userId}`);
       }
+      const companyId = user.companyId ?? null;
       let roleName = user.role;
       let roleRank = 999;
       let isExecutive = false;
@@ -107,7 +108,7 @@ async function getUserHierarchyContext(userId) {
         autoAddToProjects = Boolean(user.roleDefinition.autoAddToProjects);
       } else {
         const matchedRole = await prisma.role.findFirst({
-          where: { name: user.role, isActive: true }
+          where: { companyId, name: user.role, isActive: true, isSuperAdmin: false }
         });
         if (matchedRole) {
           roleName = matchedRole.name;
@@ -127,21 +128,23 @@ async function getUserHierarchyContext(userId) {
           roleRank = 3;
         }
       }
-      const directSubordinatesPromise = prisma.user.findMany({
-        where: { managerId: user.id },
+      const directSubordinatesPromise = companyId ? prisma.user.findMany({
+        where: { companyId, managerId: user.id, deletedAt: null },
         include: { roleDefinition: true }
-      });
+      }) : Promise.resolve([]);
       let authorizedProjectsPromise;
-      if (isExecutive) {
-        authorizedProjectsPromise = prisma.project.findMany({ select: { id: true } }).then((allProjects) => allProjects.map((p) => p.id));
+      if (!companyId) {
+        authorizedProjectsPromise = Promise.resolve([]);
+      } else if (isExecutive) {
+        authorizedProjectsPromise = prisma.project.findMany({ where: { companyId }, select: { id: true } }).then((allProjects) => allProjects.map((p) => p.id));
       } else {
         authorizedProjectsPromise = Promise.all([
           prisma.project.findMany({
-            where: { ownerId: user.id },
+            where: { companyId, ownerId: user.id },
             select: { id: true }
           }),
           prisma.task.findMany({
-            where: { assigneeId: user.id },
+            where: { companyId, assigneeId: user.id },
             select: { phase: { select: { projectId: true } } }
           })
         ]).then(([ownedProjects, taskProjects]) => {
@@ -171,10 +174,10 @@ async function getUserHierarchyContext(userId) {
           queue.push({ id: sub.id, roleRank: subRank });
         }
       }
-      while (queue.length > 0) {
+      while (queue.length > 0 && companyId) {
         const current = queue.shift();
         const nextLevel = await prisma.user.findMany({
-          where: { managerId: current.id },
+          where: { companyId, managerId: current.id, deletedAt: null },
           include: { roleDefinition: true }
         });
         for (const sub of nextLevel) {
@@ -190,6 +193,7 @@ async function getUserHierarchyContext(userId) {
       }
       const context = {
         userId: user.id,
+        companyId,
         name: user.name,
         email: user.email,
         roleName,
@@ -280,9 +284,10 @@ function canManageIssue(ctx, issue) {
   return false;
 }
 async function getVisibleWorkloadUserIds(ctx) {
+  if (!ctx.companyId) return [ctx.userId];
   if (ctx.bypassPermissions || ctx.isExecutive) {
     const allUsers = await prisma.user.findMany({
-      where: { deletedAt: null },
+      where: { companyId: ctx.companyId, deletedAt: null },
       select: { id: true }
     });
     return allUsers.map((u) => u.id);
@@ -290,9 +295,11 @@ async function getVisibleWorkloadUserIds(ctx) {
   if (ctx.autoAddToProjects) {
     const lowerRankUsers = await prisma.user.findMany({
       where: {
+        companyId: ctx.companyId,
         deletedAt: null,
         roleDefinition: {
           is: {
+            companyId: ctx.companyId,
             rank: { gt: ctx.roleRank },
             bypassPermissions: false
           }
@@ -318,6 +325,7 @@ async function getVisibleWorkloadUserIds(ctx) {
   }
   const bypassUsers = await prisma.user.findMany({
     where: {
+      companyId: ctx.companyId,
       id: { in: idsToCheck },
       roleDefinition: {
         is: {
@@ -331,9 +339,10 @@ async function getVisibleWorkloadUserIds(ctx) {
   return Array.from(candidateIds).filter((id) => id === ctx.userId || !bypassSet.has(id));
 }
 async function getVisibleDirectoryUserIds(ctx) {
+  if (!ctx.companyId) return [ctx.userId];
   if (ctx.isExecutive || ctx.canManageUsers) {
     const allUsers = await prisma.user.findMany({
-      where: { deletedAt: null },
+      where: { companyId: ctx.companyId, deletedAt: null },
       select: { id: true }
     });
     return allUsers.map((u) => u.id);
@@ -343,28 +352,24 @@ async function getVisibleDirectoryUserIds(ctx) {
   if (ctx.roleRank <= 2 || ctx.autoAddToProjects) {
     const lowerRankUsers = await prisma.user.findMany({
       where: {
+        companyId: ctx.companyId,
         deletedAt: null,
-        OR: [
-          { roleDefinition: { is: { rank: { gt: ctx.roleRank }, bypassPermissions: false } } },
-          { role: { in: ["Employee", "Intern"] } }
-        ]
+        roleDefinition: { is: { companyId: ctx.companyId, rank: { gt: ctx.roleRank }, bypassPermissions: false } }
       },
       select: { id: true }
     });
     lowerRankUsers.forEach((u) => visibleIds.add(u.id));
   }
   const ownedProjectsCount = await prisma.project.count({
-    where: { ownerId: ctx.userId }
+    where: { companyId: ctx.companyId, ownerId: ctx.userId }
   });
   const isProjectOwner = ownedProjectsCount > 0;
   if (isProjectOwner) {
     const allEmployees = await prisma.user.findMany({
       where: {
+        companyId: ctx.companyId,
         deletedAt: null,
-        OR: [
-          { role: "Employee" },
-          { roleDefinition: { is: { rank: 3 } } }
-        ]
+        roleDefinition: { is: { companyId: ctx.companyId, rank: 3 } }
       },
       select: { id: true }
     });
@@ -418,27 +423,26 @@ async function getVisibleDirectoryUserIds(ctx) {
 async function getLeaveApprover(userId) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { id: true, role: true, managerId: true }
+    select: { id: true, companyId: true, role: true, managerId: true, roleDefinition: { select: { isExecutive: true, rank: true } } }
   });
-  if (!user || user.role === "CEO") {
+  if (!user || !user.companyId || user.roleDefinition?.isExecutive || user.roleDefinition?.rank === 1) {
     return null;
   }
   if (!user.managerId) {
     const executive = await prisma.user.findFirst({
       where: {
+        companyId: user.companyId,
+        deletedAt: null,
         id: { not: userId },
-        OR: [
-          { roleDefinition: { isExecutive: true, isActive: true } },
-          { role: "CEO" }
-        ]
+        roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false }
       },
       select: { id: true, name: true, email: true, role: true },
       orderBy: { createdAt: "asc" }
     });
     return executive;
   }
-  const manager = await prisma.user.findUnique({
-    where: { id: user.managerId },
+  const manager = await prisma.user.findFirst({
+    where: { id: user.managerId, companyId: user.companyId, deletedAt: null },
     select: { id: true, name: true, email: true, role: true }
   });
   return manager;
@@ -453,13 +457,13 @@ async function resolveLeaveNotificationRecipients(requesterId) {
       }
     }
   });
-  if (!requester) {
+  if (!requester || !requester.companyId) {
     return [];
   }
-  const requesterRank = requester.roleDefinition?.rank ?? (requester.role === "CEO" ? 1 : requester.role === "CTO" ? 2 : requester.role === "Intern" ? 4 : 3);
-  const requesterRoleName = (requester.roleDefinition?.name || requester.role || "").toUpperCase();
-  const isExecutive = requester.roleDefinition?.isExecutive || requesterRank === 1 || requesterRoleName === "CEO";
-  const isCTO = !isExecutive && (requesterRank === 2 || requesterRoleName === "CTO" || requesterRoleName === "PROJECTOWNER");
+  const companyId = requester.companyId;
+  const requesterRank = requester.roleDefinition?.rank ?? 3;
+  const isExecutive = Boolean(requester.roleDefinition?.isExecutive) || requesterRank === 1;
+  const isCTO = !isExecutive && requesterRank === 2;
   const candidates = [];
   if (isExecutive) {
     const approver = await getLeaveApprover(requester.id);
@@ -469,12 +473,13 @@ async function resolveLeaveNotificationRecipients(requesterId) {
   } else if (isCTO) {
     const ceoUsers = await prisma.user.findMany({
       where: {
+        companyId,
+        deletedAt: null,
         id: { not: requester.id },
         isSignupCompleted: true,
         OR: [
-          { roleDefinition: { isExecutive: true, isActive: true } },
-          { roleDefinition: { rank: 1, isActive: true } },
-          { role: "CEO" }
+          { roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false } },
+          { roleDefinition: { rank: 1, isActive: true, isSuperAdmin: false } }
         ]
       },
       include: { roleDefinition: true }
@@ -483,25 +488,23 @@ async function resolveLeaveNotificationRecipients(requesterId) {
   } else {
     const ctoUsers = await prisma.user.findMany({
       where: {
+        companyId,
+        deletedAt: null,
         id: { not: requester.id },
         isSignupCompleted: true,
-        OR: [
-          { roleDefinition: { rank: 2, isActive: true } },
-          { roleDefinition: { name: { equals: "CTO", mode: "insensitive" }, isActive: true } },
-          { role: "CTO" },
-          { role: "ProjectOwner" }
-        ]
+        roleDefinition: { rank: 2, isActive: true, isSuperAdmin: false }
       },
       include: { roleDefinition: true }
     });
     const ceoUsers = await prisma.user.findMany({
       where: {
+        companyId,
+        deletedAt: null,
         id: { not: requester.id },
         isSignupCompleted: true,
         OR: [
-          { roleDefinition: { isExecutive: true, isActive: true } },
-          { roleDefinition: { rank: 1, isActive: true } },
-          { role: "CEO" }
+          { roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false } },
+          { roleDefinition: { rank: 1, isActive: true, isSuperAdmin: false } }
         ]
       },
       include: { roleDefinition: true }
@@ -564,8 +567,12 @@ function canWithdrawLeaveRequest(ctx, leave) {
   return false;
 }
 async function getVisibleLeaveUserIds(ctx) {
+  if (!ctx.companyId) return [ctx.userId];
   if (ctx.isExecutive) {
-    const allUsers = await prisma.user.findMany({ select: { id: true } });
+    const allUsers = await prisma.user.findMany({
+      where: { companyId: ctx.companyId, deletedAt: null },
+      select: { id: true }
+    });
     return allUsers.map((u) => u.id);
   }
   if (ctx.allSubordinateIds.length > 0) {
@@ -605,12 +612,13 @@ var init_authorizationService = __esm({
 
 // server.ts
 import dotenv2 from "dotenv";
-import path5 from "path";
+import path6 from "path";
 import express from "express";
+import crypto4 from "crypto";
 import http from "http";
 import cors from "cors";
 import helmet from "helmet";
-import multer5 from "multer";
+import multer6 from "multer";
 
 // server/auth.ts
 init_prisma();
@@ -671,20 +679,25 @@ async function ensureCanonicalPermissions() {
   if (canonicalPermissionsSynced) return;
   try {
     for (const perm of CANONICAL_PERMISSIONS) {
-      await prisma.configuration.upsert({
-        where: { key: perm.key },
-        update: {},
-        create: { key: perm.key, name: perm.name }
+      const existing = await prisma.configuration.findFirst({
+        where: { companyId: null, key: perm.key },
+        select: { id: true }
       });
+      if (!existing) {
+        await prisma.configuration.create({
+          data: { companyId: null, key: perm.key, name: perm.name }
+        });
+      }
     }
     canonicalPermissionsSynced = true;
   } catch (err) {
     console.warn("[PermissionService] Failed to ensure canonical permissions:", err);
   }
 }
-async function getConfigurations() {
+async function getConfigurations(companyId) {
   await ensureCanonicalPermissions();
   return prisma.configuration.findMany({
+    where: companyId ? { OR: [{ companyId: null }, { companyId }] } : { companyId: null },
     orderBy: { createdAt: "asc" },
     select: {
       id: true,
@@ -694,9 +707,12 @@ async function getConfigurations() {
     }
   });
 }
-async function createConfiguration(actor, data) {
+async function createConfiguration(actor, data, companyId) {
   if (!isUnrestrictedUser(actor)) {
     throw new PermissionServiceError(403, "Restricted to top-level executive role");
+  }
+  if (!companyId) {
+    throw new PermissionServiceError(400, "Company context is required");
   }
   const name = String(data?.name || "").trim();
   if (!name || name.length > 100) {
@@ -710,14 +726,18 @@ async function createConfiguration(actor, data) {
       "Invalid configuration key format. Must be 2-64 lowercase alphanumeric characters or underscores, starting with a letter."
     );
   }
-  const existing = await prisma.configuration.findUnique({
-    where: { key: rawKey }
+  const existing = await prisma.configuration.findFirst({
+    where: {
+      key: rawKey,
+      OR: [{ companyId: null }, { companyId }]
+    }
   });
   if (existing) {
     throw new PermissionServiceError(409, "Configuration key already exists");
   }
   const created = await prisma.configuration.create({
     data: {
+      companyId,
       name,
       key: rawKey
     },
@@ -739,6 +759,7 @@ async function getUserPermissionKeys(userId) {
       select: { permissions: true }
     }),
     prisma.configuration.findMany({
+      where: { companyId: null },
       select: { key: true }
     })
   ]);
@@ -779,7 +800,7 @@ async function getTargetUserPermissions(actor, targetUserId) {
     where: { id: targetUserId },
     include: { roleDefinition: true }
   });
-  if (!targetUser) {
+  if (!targetUser || !actor?.companyId || targetUser.companyId !== actor.companyId || targetUser.deletedAt !== null) {
     throw new PermissionServiceError(404, "Target user not found");
   }
   const targetRank = targetUser.roleDefinition?.rank ?? 4;
@@ -792,6 +813,7 @@ async function getTargetUserPermissions(actor, targetUserId) {
   }
   const [configs, targetPermissionRow] = await Promise.all([
     prisma.configuration.findMany({
+      where: { companyId: null },
       orderBy: { createdAt: "asc" },
       select: { key: true, name: true }
     }),
@@ -835,7 +857,7 @@ async function updateUserPermissions(actor, targetUserId, rawUpdates) {
     where: { id: targetUserId },
     include: { roleDefinition: true }
   });
-  if (!targetUser) {
+  if (!targetUser || !actor?.companyId || targetUser.companyId !== actor.companyId || targetUser.deletedAt !== null) {
     throw new PermissionServiceError(404, "Target user not found");
   }
   const targetRank = targetUser.roleDefinition?.rank ?? 4;
@@ -850,6 +872,7 @@ async function updateUserPermissions(actor, targetUserId, rawUpdates) {
     );
   }
   const validConfigs = await prisma.configuration.findMany({
+    where: { companyId: null },
     select: { key: true }
   });
   const validKeySet = new Set(validConfigs.map((c) => c.key));
@@ -893,12 +916,25 @@ async function updateUserPermissions(actor, targetUserId, rawUpdates) {
   invalidateUserAuthCache(targetUserId);
   return getTargetUserPermissions(actor, targetUserId);
 }
-async function addAutoJoinRoleUsersToProject(tx, projectId) {
+async function addAutoJoinRoleUsersToProject(tx, projectId, companyId) {
   if (!projectId) return;
+  let resolvedCompanyId = companyId;
+  if (!resolvedCompanyId) {
+    const project = await tx.project.findUnique({
+      where: { id: projectId },
+      select: { companyId: true }
+    });
+    resolvedCompanyId = project?.companyId;
+  }
+  if (!resolvedCompanyId) return;
   const users = await tx.user.findMany({
     where: {
+      companyId: resolvedCompanyId,
+      deletedAt: null,
       roleDefinition: {
         is: {
+          companyId: resolvedCompanyId,
+          isSuperAdmin: false,
           autoAddToProjects: true,
           isActive: true
         }
@@ -917,9 +953,19 @@ async function addAutoJoinRoleUsersToProject(tx, projectId) {
     });
   }
 }
-async function addUserToAllExistingProjects(userId) {
+async function addUserToAllExistingProjects(userId, companyId) {
   if (!userId) return;
+  let resolvedCompanyId = companyId;
+  if (!resolvedCompanyId) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { companyId: true }
+    });
+    resolvedCompanyId = user?.companyId ?? void 0;
+  }
+  if (!resolvedCompanyId) return;
   const projects = await prisma.project.findMany({
+    where: { companyId: resolvedCompanyId },
     select: { id: true }
   });
   if (projects.length > 0) {
@@ -1115,6 +1161,34 @@ function invalidateUserAuthCache2(userId) {
 }
 var invalidateAuthUserCache = invalidateUserAuthCache2;
 registerAuthCacheInvalidator(invalidateUserAuthCache2);
+function invalidateAuthCacheForCompany(companyId) {
+  if (!companyId) return;
+  for (const [userId, entry] of authUserCache.entries()) {
+    if (entry.user.companyId === companyId) {
+      authUserCache.delete(userId);
+    }
+  }
+}
+var AUTH_EXEMPT_PATHS = /* @__PURE__ */ new Set(["/api/auth/login", "/api/auth/logout", "/api/health", "/"]);
+function checkCompanyAccess(req, res, authUser) {
+  if (AUTH_EXEMPT_PATHS.has(req.path)) {
+    return true;
+  }
+  if (authUser.isSuperAdmin) {
+    return true;
+  }
+  if (!authUser.companyId || !authUser.company) {
+    res.status(403).json({ error: "Account is not linked to an active company." });
+    return false;
+  }
+  if (authUser.company.status !== "ACTIVE") {
+    res.status(403).json({
+      error: "Your company account is suspended. Contact platform support."
+    });
+    return false;
+  }
+  return true;
+}
 async function authenticate(req, res, next) {
   let token = null;
   const authHeader = req.headers.authorization;
@@ -1133,12 +1207,15 @@ async function authenticate(req, res, next) {
     const now = Date.now();
     const cached = authUserCache.get(userId);
     if (cached && cached.expiresAt > now) {
+      if (!checkCompanyAccess(req, res, cached.user)) {
+        return;
+      }
       req.user = cached.user;
       return next();
     }
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      include: { roleDefinition: true }
+      include: { roleDefinition: true, company: true }
     });
     if (user) {
       if (user.deletedAt !== null && user.deletedAt !== void 0) {
@@ -1147,12 +1224,20 @@ async function authenticate(req, res, next) {
         return next();
       }
       const roleDef = user.roleDefinition;
+      const isSuperAdmin = Boolean(roleDef?.isSuperAdmin);
       const roleName = roleDef?.name || user.role;
-      const roleRank = roleDef?.rank ?? (user.role === "CEO" ? 1 : user.role === "CTO" || user.role === "ProjectOwner" ? 2 : user.role === "Intern" ? 4 : 3);
-      const isExecutive = roleDef?.isExecutive ?? user.role === "CEO";
-      const canManageUsers = roleDef?.canManageUsers ?? user.role === "CEO";
+      const roleRank = roleDef?.rank ?? (isSuperAdmin ? 0 : 3);
+      const isExecutive = roleDef?.isExecutive ?? false;
+      const canManageUsers = roleDef?.canManageUsers ?? false;
       const bypassPermissions = roleDef?.bypassPermissions ?? false;
-      const permissions = bypassPermissions ? [] : await getUserPermissionKeys(user.id);
+      const permissions = isSuperAdmin || bypassPermissions ? [] : await getUserPermissionKeys(user.id);
+      const company = user.company ? {
+        id: user.company.id,
+        name: user.company.name,
+        slug: user.company.slug,
+        status: user.company.status,
+        logoUrl: user.company.logoUrl ?? null
+      } : null;
       const authUser = {
         id: user.id,
         name: user.name,
@@ -1161,10 +1246,13 @@ async function authenticate(req, res, next) {
         role: roleName,
         roleId: user.roleId || roleDef?.id || null,
         roleRank,
+        isSuperAdmin,
         isExecutive,
         canManageUsers,
         bypassPermissions,
         permissions,
+        companyId: user.companyId ?? null,
+        company,
         managerId: user.managerId || null,
         department: user.department,
         avatarUrl: user.avatarUrl,
@@ -1172,6 +1260,9 @@ async function authenticate(req, res, next) {
         createdAt: user.createdAt,
         updatedAt: user.updatedAt
       };
+      if (!checkCompanyAccess(req, res, authUser)) {
+        return;
+      }
       authUserCache.set(user.id, { user: authUser, expiresAt: Date.now() + 3e4 });
       req.user = authUser;
     } else {
@@ -1194,7 +1285,7 @@ function requireCanManageUsers(req, res, next) {
   if (!req.user) {
     return res.status(401).json({ error: "Unauthorized: Authentication required." });
   }
-  if (!req.user.canManageUsers && !req.user.isExecutive && req.user.role !== "CEO") {
+  if (!req.user.canManageUsers && !req.user.isExecutive && !req.user.bypassPermissions) {
     return res.status(403).json({
       error: "Forbidden: You do not have permission to manage users or organizational roles."
     });
@@ -1223,6 +1314,37 @@ function requireUnrestricted(req, res, next) {
   next();
 }
 
+// server/middleware/tenant.ts
+function requireSuperAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: "Unauthorized: Authentication required." });
+  }
+  if (req.user.isSuperAdmin !== true || req.user.companyId !== null) {
+    return res.status(403).json({ error: "Forbidden: SuperAdmin access required." });
+  }
+  return next();
+}
+function requireTenantContext(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: "Unauthorized: Authentication required." });
+  }
+  if (req.user.isSuperAdmin) {
+    return res.status(403).json({
+      error: "Forbidden: SuperAdmin accounts cannot access tenant-scoped endpoints directly."
+    });
+  }
+  if (typeof req.user.companyId !== "number" || !Number.isInteger(req.user.companyId) || req.user.companyId <= 0 || !req.user.company) {
+    return res.status(403).json({ error: "Account is not linked to an active company." });
+  }
+  if (req.user.company.status !== "ACTIVE") {
+    return res.status(403).json({
+      error: "Your company account is suspended. Contact platform support."
+    });
+  }
+  req.tenantId = req.user.companyId;
+  return next();
+}
+
 // server/socket.ts
 init_prisma();
 import { Server as SocketIOServer } from "socket.io";
@@ -1246,8 +1368,20 @@ var PUSH_NOTIFICATION_TYPES = /* @__PURE__ */ new Set([
 async function createNotification(params) {
   const isPush = params.isPush !== void 0 ? params.isPush : PUSH_NOTIFICATION_TYPES.has(params.type);
   try {
+    let resolvedCompanyId = params.companyId;
+    if (!resolvedCompanyId) {
+      const targetUser = await prisma.user.findUnique({
+        where: { id: params.userId },
+        select: { companyId: true }
+      });
+      resolvedCompanyId = targetUser?.companyId ?? void 0;
+    }
+    if (!resolvedCompanyId) {
+      return null;
+    }
     const notification = await prisma.notification.create({
       data: {
+        companyId: resolvedCompanyId,
         userId: params.userId,
         projectId: params.projectId,
         title: params.title,
@@ -1268,13 +1402,21 @@ async function createNotification(params) {
 // server/routes/chat.ts
 init_authorizationService();
 var router = Router();
-async function canAccessProjectChat(userId, _userRole, projectId) {
+router.use(requireTenantContext);
+async function canAccessProjectChat(userId, _userRole, projectId, companyId) {
+  if (companyId) {
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId },
+      select: { id: true }
+    });
+    if (!project) return false;
+  }
   const ctx = await getUserHierarchyContext(userId);
   return canViewProject(ctx, projectId);
 }
-async function getProjectMembersList(projectId) {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
+async function getProjectMembersList(projectId, companyId) {
+  const project = await prisma.project.findFirst({
+    where: companyId ? { id: projectId, companyId } : { id: projectId },
     include: {
       owner: { select: { id: true, name: true, role: true, avatarUrl: true, department: true, email: true } },
       memberships: {
@@ -1327,11 +1469,11 @@ router.get("/projects/:id/chat/conversations", requireAuth, async (req, res) => 
   try {
     const { id: projectId } = req.params;
     const user = req.user;
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot access this chat." });
     }
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId);
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
     }
@@ -1427,12 +1569,12 @@ router.get("/projects/:id/chat/conversations/:conversationId/messages", requireA
   try {
     const { id: projectId, conversationId } = req.params;
     const user = req.user;
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot access this chat." });
     }
-    const conversation = await prisma.chatConversation.findUnique({
-      where: { id: conversationId },
+    const conversation = await prisma.chatConversation.findFirst({
+      where: { id: conversationId, project: { companyId: req.tenantId } },
       include: {
         user1: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
         user2: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } }
@@ -1460,7 +1602,7 @@ router.get("/projects/:id/chat/conversations/:conversationId/messages", requireA
         }
       }
     });
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId);
     await prisma.chatReadState.upsert({
       where: {
         projectId_userId_conversationId: { projectId, userId: user.id, conversationId }
@@ -1491,12 +1633,12 @@ router.post("/projects/:id/chat/conversations/:conversationId/messages", require
     if (!body || typeof body !== "string" || body.trim().length === 0) {
       return res.status(400).json({ error: "Message body cannot be empty" });
     }
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot send messages." });
     }
-    const conversation = await prisma.chatConversation.findUnique({
-      where: { id: conversationId },
+    const conversation = await prisma.chatConversation.findFirst({
+      where: { id: conversationId, project: { companyId: req.tenantId } },
       include: {
         user1: { select: { id: true, name: true, role: true, avatarUrl: true } },
         user2: { select: { id: true, name: true, role: true, avatarUrl: true } },
@@ -1511,7 +1653,7 @@ router.post("/projects/:id/chat/conversations/:conversationId/messages", require
         return res.status(403).json({ error: "You cannot send messages in this private direct conversation." });
       }
     }
-    const { members } = await getProjectMembersList(projectId);
+    const { members } = await getProjectMembersList(projectId, req.tenantId);
     const candidateUsers = /* @__PURE__ */ new Map();
     members.forEach((m) => {
       candidateUsers.set(m.name.toLowerCase(), { id: m.id, name: m.name });
@@ -1562,6 +1704,7 @@ router.post("/projects/:id/chat/conversations/:conversationId/messages", require
       for (const mentionedId of mentionedUserIds) {
         if (mentionedId !== user.id) {
           await createNotification({
+            companyId: req.tenantId,
             userId: mentionedId,
             projectId,
             title: `Mentioned in ${conversation.project.name}`,
@@ -1577,6 +1720,7 @@ router.post("/projects/:id/chat/conversations/:conversationId/messages", require
       emitToUser(recipientId, "chat:message", payload);
       emitToUser(user.id, "chat:message", payload);
       await createNotification({
+        companyId: req.tenantId,
         userId: recipientId,
         projectId,
         title: `Direct message from ${user.name} (${conversation.project.name})`,
@@ -1603,18 +1747,18 @@ router.post("/projects/:id/chat/direct", requireAuth, async (req, res) => {
     if (recipientId === user.id) {
       return res.status(400).json({ error: "Cannot start a direct message conversation with yourself" });
     }
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not authorized for this project" });
     }
-    const recipientUser = await prisma.user.findUnique({
-      where: { id: recipientId },
+    const recipientUser = await prisma.user.findFirst({
+      where: { id: recipientId, companyId: req.tenantId, deletedAt: null },
       select: { id: true, name: true, role: true, avatarUrl: true, department: true }
     });
     if (!recipientUser) {
       return res.status(404).json({ error: "Target member not found" });
     }
-    const recipientHasAccess = await canAccessProjectChat(recipientId, recipientUser.role, projectId);
+    const recipientHasAccess = await canAccessProjectChat(recipientId, recipientUser.role, projectId, req.tenantId);
     if (!recipientHasAccess) {
       return res.status(403).json({ error: "Target member does not have access to this project" });
     }
@@ -1638,7 +1782,7 @@ router.post("/projects/:id/chat/conversations/:conversationId/read", requireAuth
   try {
     const { id: projectId, conversationId } = req.params;
     const user = req.user;
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot access this chat." });
     }
@@ -1664,14 +1808,14 @@ router.get("/projects/:id/chat", requireAuth, async (req, res) => {
     const { id: projectId } = req.params;
     const user = req.user;
     const conversationIdQuery = req.query.conversationId;
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot access this chat." });
     }
     let conversation;
     if (conversationIdQuery) {
-      conversation = await prisma.chatConversation.findUnique({
-        where: { id: conversationIdQuery },
+      conversation = await prisma.chatConversation.findFirst({
+        where: { id: conversationIdQuery, project: { companyId: req.tenantId } },
         include: {
           user1: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
           user2: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } }
@@ -1700,7 +1844,7 @@ router.get("/projects/:id/chat", requireAuth, async (req, res) => {
         }
       }
     });
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId);
     await prisma.chatReadState.upsert({
       where: {
         projectId_userId_conversationId: { projectId, userId: user.id, conversationId: conversation.id }
@@ -1728,14 +1872,14 @@ router.post("/projects/:id/chat", requireAuth, async (req, res) => {
     if (!body || typeof body !== "string" || body.trim().length === 0) {
       return res.status(400).json({ error: "Message body cannot be empty" });
     }
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot send messages." });
     }
     let conversation;
     if (explicitConvId) {
-      conversation = await prisma.chatConversation.findUnique({
-        where: { id: explicitConvId },
+      conversation = await prisma.chatConversation.findFirst({
+        where: { id: explicitConvId, project: { companyId: req.tenantId } },
         include: { project: { select: { id: true, name: true } } }
       });
       if (!conversation || conversation.projectId !== projectId) {
@@ -1747,7 +1891,7 @@ router.post("/projects/:id/chat", requireAuth, async (req, res) => {
     } else {
       conversation = await getOrCreateGroupConversation(projectId);
     }
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId);
     if (!project) return res.status(404).json({ error: "Project not found" });
     const candidateUsers = /* @__PURE__ */ new Map();
     members.forEach((m) => {
@@ -1799,6 +1943,7 @@ router.post("/projects/:id/chat", requireAuth, async (req, res) => {
       for (const mentionedId of mentionedUserIds) {
         if (mentionedId !== user.id) {
           await createNotification({
+            companyId: req.tenantId,
             userId: mentionedId,
             projectId,
             title: `Mentioned in ${project.name}`,
@@ -1814,6 +1959,7 @@ router.post("/projects/:id/chat", requireAuth, async (req, res) => {
       emitToUser(recipientId, "chat:message", payload);
       emitToUser(user.id, "chat:message", payload);
       await createNotification({
+        companyId: req.tenantId,
         userId: recipientId,
         projectId,
         title: `Direct message from ${user.name} (${project.name})`,
@@ -1833,7 +1979,7 @@ router.post("/projects/:id/chat/read", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId);
     if (!hasAccess) {
       return res.status(403).json({ error: "You are not a member of this project and cannot access this chat." });
     }
@@ -1853,9 +1999,7 @@ router.get("/chat/unread-counts", requireAuth, async (req, res) => {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const projects = await prisma.project.findMany({
-      where: ctx.isExecutive ? {} : {
-        id: { in: ctx.authorizedProjectIds }
-      },
+      where: ctx.isExecutive ? { companyId: req.tenantId } : { companyId: req.tenantId, id: { in: ctx.authorizedProjectIds } },
       select: { id: true }
     });
     const projectIds = projects.map((p) => p.id);
@@ -3172,8 +3316,9 @@ router2.get("/me", async (req, res) => {
     if (!req.user) {
       return res.status(401).json({ error: "Not authenticated" });
     }
-    const allUsers = await prisma.user.findMany({
+    const allUsers = req.user.companyId ? await prisma.user.findMany({
       where: {
+        companyId: req.user.companyId,
         isSignupCompleted: true,
         deletedAt: null
       },
@@ -3186,9 +3331,12 @@ router2.get("/me", async (req, res) => {
         avatarUrl: true
       },
       orderBy: { name: "asc" }
-    });
+    }) : [];
     res.json({
       currentUser: req.user,
+      isSuperAdmin: req.user.isSuperAdmin,
+      companyId: req.user.companyId,
+      company: req.user.company,
       directory: allUsers
     });
   } catch (error) {
@@ -3206,20 +3354,28 @@ router2.post("/login", authLoginLimiter, async (req, res) => {
     if (identifier && typeof identifier === "string") {
       const parsed = parseIdentifier(identifier);
       if (parsed.type === "email") {
-        user = await prisma.user.findUnique({ where: { email: parsed.value } });
-      } else {
         user = await prisma.user.findUnique({
-          where: { phone: parsed.value }
+          where: { email: parsed.value },
+          include: { roleDefinition: true, company: true }
         });
+      } else {
+        const candidates = await prisma.user.findMany({
+          where: { phone: parsed.value, deletedAt: null },
+          include: { roleDefinition: true, company: true }
+        });
+        user = candidates.find((c) => typeof c.password === "string" && verifyPassword(password, c.password)) || candidates[0] || null;
       }
     } else if (email && typeof email === "string") {
       user = await prisma.user.findUnique({
-        where: { email: normalizeEmail(email) }
+        where: { email: normalizeEmail(email) },
+        include: { roleDefinition: true, company: true }
       });
     } else if (phone && typeof phone === "string") {
-      user = await prisma.user.findUnique({
-        where: { phone: normalizePhone(phone) }
+      const candidates = await prisma.user.findMany({
+        where: { phone: normalizePhone(phone), deletedAt: null },
+        include: { roleDefinition: true, company: true }
       });
+      user = candidates.find((c) => typeof c.password === "string" && verifyPassword(password, c.password)) || candidates[0] || null;
     }
     const storedHash = user ? user.password : null;
     if (!user || !storedHash || typeof storedHash !== "string") {
@@ -3234,6 +3390,24 @@ router2.post("/login", authLoginLimiter, async (req, res) => {
         error: "Account is not active. Please complete signup or contact your administrator."
       });
     }
+    const isSuperAdmin = Boolean(user.roleDefinition?.isSuperAdmin);
+    if (!isSuperAdmin && (!user.companyId || !user.company)) {
+      return res.status(403).json({
+        error: "Account is not linked to an active company."
+      });
+    }
+    if (!isSuperAdmin && user.company.status !== "ACTIVE") {
+      return res.status(403).json({
+        error: "Your company account is suspended. Contact platform support."
+      });
+    }
+    const companyPayload = user.company ? {
+      id: user.company.id,
+      name: user.company.name,
+      slug: user.company.slug,
+      status: user.company.status,
+      logoUrl: user.company.logoUrl ?? null
+    } : null;
     const token = signSessionToken(user.id);
     setSessionCookie(res, token);
     res.json({
@@ -3243,9 +3417,12 @@ router2.post("/login", authLoginLimiter, async (req, res) => {
         name: user.name,
         email: user.email,
         phone: user.phone,
-        role: user.role,
+        role: user.roleDefinition?.name || user.role,
         department: user.department,
-        avatarUrl: user.avatarUrl
+        avatarUrl: user.avatarUrl,
+        isSuperAdmin,
+        companyId: user.companyId ?? null,
+        company: companyPayload
       }
     });
   } catch (error) {
@@ -3287,24 +3464,28 @@ async function resolvePreRegisteredCandidate(reqBody) {
   let user = null;
   if (candidateEmail) {
     user = await prisma.user.findUnique({
-      where: { email: candidateEmail }
+      where: { email: candidateEmail },
+      include: { company: true, roleDefinition: true }
     });
   } else if (candidatePhone) {
-    user = await prisma.user.findUnique({
-      where: { phone: candidatePhone }
+    const matches = await prisma.user.findMany({
+      where: { phone: candidatePhone, deletedAt: null },
+      include: { company: true, roleDefinition: true }
     });
+    if (matches.length > 1) {
+      return {
+        errorStatus: 400,
+        errorMessage: "Multiple accounts match this phone number. Please use your work email address instead.",
+        user: null
+      };
+    }
+    user = matches[0] || null;
   }
-  if (!user) {
+  const uniformUnavailableMsg = "Registration is not available for the provided details. Please contact your company administrator or sign in if you already have an account.";
+  if (!user || user.deletedAt !== null && user.deletedAt !== void 0) {
     return {
       errorStatus: 403,
-      errorMessage: "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account.",
-      user: null
-    };
-  }
-  if (user.deletedAt !== null && user.deletedAt !== void 0) {
-    return {
-      errorStatus: 403,
-      errorMessage: "This account has been deactivated. Contact your administrator.",
+      errorMessage: uniformUnavailableMsg,
       user: null
     };
   }
@@ -3313,15 +3494,22 @@ async function resolvePreRegisteredCandidate(reqBody) {
     if (prePhone && !isMatchingPhone(prePhone, candidatePhone)) {
       return {
         errorStatus: 403,
-        errorMessage: "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account.",
+        errorMessage: uniformUnavailableMsg,
         user: null
       };
     }
   }
+  if (!user.roleDefinition?.isSuperAdmin && user.company?.status !== "ACTIVE") {
+    return {
+      errorStatus: 403,
+      errorMessage: uniformUnavailableMsg,
+      user: null
+    };
+  }
   if (user.isSignupCompleted) {
     return {
-      errorStatus: 400,
-      errorMessage: "An account with this email address has already completed registration. Please sign in instead.",
+      errorStatus: 403,
+      errorMessage: uniformUnavailableMsg,
       user: null
     };
   }
@@ -3554,28 +3742,24 @@ var handleRegister = async (req, res) => {
     const cleanEmail = normalizeEmail(email);
     const cleanPhone = phone.replace(/\D/g, "");
     const preRegisteredUser = await prisma.user.findUnique({
-      where: { email: cleanEmail }
+      where: { email: cleanEmail },
+      include: { company: true, roleDefinition: true }
     });
-    if (!preRegisteredUser) {
-      return res.status(403).json({
-        error: "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account."
-      });
-    }
-    if (preRegisteredUser.deletedAt !== null && preRegisteredUser.deletedAt !== void 0) {
-      return res.status(403).json({
-        error: "This account has been deactivated. Contact your administrator."
-      });
+    const uniformRegisterMsg = "Registration is not available for the provided details. Please contact your company administrator or sign in if you already have an account.";
+    if (!preRegisteredUser || preRegisteredUser.deletedAt !== null && preRegisteredUser.deletedAt !== void 0) {
+      return res.status(403).json({ error: uniformRegisterMsg });
     }
     const prePhone = preRegisteredUser.phone ? normalizePhone(preRegisteredUser.phone) : null;
     if (!prePhone || !isMatchingPhone(prePhone, cleanPhone)) {
+      return res.status(403).json({ error: uniformRegisterMsg });
+    }
+    if (!preRegisteredUser.roleDefinition?.isSuperAdmin && preRegisteredUser.company?.status !== "ACTIVE") {
       return res.status(403).json({
-        error: "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account."
+        error: "Your company account is suspended. Contact platform support."
       });
     }
     if (preRegisteredUser.isSignupCompleted) {
-      return res.status(400).json({
-        error: "An account with this email address has already completed registration. Please sign in instead."
-      });
+      return res.status(403).json({ error: uniformRegisterMsg });
     }
     const challenge = parseVerificationChallenge(
       preRegisteredUser.verificationCode
@@ -3724,13 +3908,23 @@ router2.post("/forgot-password", otpResetLimiter, async (req, res) => {
     }
     let user = null;
     if (parsed.type === "email") {
-      user = await prisma.user.findUnique({ where: { email: parsed.value } });
-    } else {
       user = await prisma.user.findUnique({
-        where: { phone: parsed.value }
+        where: { email: parsed.value },
+        include: { company: true, roleDefinition: true }
       });
+    } else {
+      const matches = await prisma.user.findMany({
+        where: { phone: parsed.value, deletedAt: null },
+        include: { company: true, roleDefinition: true }
+      });
+      if (matches.length > 1) {
+        return res.status(400).json({
+          error: "Multiple accounts match this phone number. Please use your email address instead."
+        });
+      }
+      user = matches[0] || null;
     }
-    if (!user || !user.isSignupCompleted || user.deletedAt !== null && user.deletedAt !== void 0) {
+    if (!user || !user.isSignupCompleted || user.deletedAt !== null && user.deletedAt !== void 0 || !user.roleDefinition?.isSuperAdmin && user.company?.status !== "ACTIVE") {
       recordInMemoryOtpCooldown(cooldownKey);
       return res.json({
         success: true,
@@ -3803,13 +3997,23 @@ router2.post("/reset-password", otpResetLimiter, async (req, res) => {
     const parsed = parseIdentifier(identifier);
     let user = null;
     if (parsed.type === "email") {
-      user = await prisma.user.findUnique({ where: { email: parsed.value } });
-    } else {
       user = await prisma.user.findUnique({
-        where: { phone: parsed.value }
+        where: { email: parsed.value },
+        include: { company: true, roleDefinition: true }
       });
+    } else {
+      const matches = await prisma.user.findMany({
+        where: { phone: parsed.value, deletedAt: null },
+        include: { company: true, roleDefinition: true }
+      });
+      if (matches.length > 1) {
+        return res.status(400).json({
+          error: "Multiple accounts match this phone number. Please use your email address instead."
+        });
+      }
+      user = matches[0] || null;
     }
-    if (!user || user.deletedAt !== null && user.deletedAt !== void 0) {
+    if (!user || user.deletedAt !== null && user.deletedAt !== void 0 || !user.roleDefinition?.isSuperAdmin && user.company?.status !== "ACTIVE") {
       return res.status(400).json({ error: "Invalid recovery code or account details." });
     }
     const storedToken = user.resetToken;
@@ -3878,126 +4082,6 @@ router2.post("/reset-password", otpResetLimiter, async (req, res) => {
     res.status(500).json({ error: "Failed to reset password" });
   }
 });
-router2.post(
-  "/pre-register",
-  requireAuth,
-  requirePermission("add_user"),
-  async (req, res) => {
-    try {
-      const {
-        name,
-        email,
-        phone,
-        role,
-        roleId,
-        managerId,
-        department,
-        portalUrl: clientPortalUrl
-      } = req.body;
-      if (!name || typeof name !== "string" || name.trim().length < 2) {
-        return res.status(400).json({ error: "Full name is required (minimum 2 characters)." });
-      }
-      if (!email || typeof email !== "string" || !isValidEmail(email)) {
-        return res.status(400).json({ error: "A valid email address is required." });
-      }
-      if (!phone || typeof phone !== "string" || !isValidPhone(phone)) {
-        return res.status(400).json({ error: "A valid phone number is required (7\u201315 digits)." });
-      }
-      const cleanEmail = normalizeEmail(email);
-      const cleanPhone = phone.replace(/\D/g, "");
-      const existingEmail = await prisma.user.findUnique({
-        where: { email: cleanEmail }
-      });
-      if (existingEmail) {
-        return res.status(400).json({
-          error: "An account with this email address already exists."
-        });
-      }
-      const existingPhone = await prisma.user.findUnique({
-        where: { phone: cleanPhone }
-      });
-      if (existingPhone) {
-        return res.status(400).json({ error: "An account with this phone number already exists." });
-      }
-      let targetRole = null;
-      if (roleId) {
-        targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
-      } else if (role) {
-        targetRole = await prisma.role.findFirst({ where: { name: String(role) } });
-      }
-      if (!targetRole || !targetRole.isActive) {
-        return res.status(400).json({ error: "Selected role is invalid or inactive." });
-      }
-      if (!canManageTargetRank(req.user, targetRole.rank) || !isUnrestrictedUser(req.user) && targetRole.bypassPermissions) {
-        return res.status(403).json({
-          error: "Cannot assign a role at or above your hierarchy level"
-        });
-      }
-      const finalRoleId = targetRole.id;
-      const assignedRole = targetRole.name;
-      if (managerId) {
-        const manager = await prisma.user.findUnique({
-          where: { id: managerId }
-        });
-        if (!manager) {
-          return res.status(400).json({ error: "Specified manager not found." });
-        }
-      }
-      const preRegistered = await prisma.user.create({
-        data: {
-          name: name.trim(),
-          email: cleanEmail,
-          phone: cleanPhone,
-          role: assignedRole,
-          roleId: finalRoleId,
-          managerId: managerId || null,
-          department: department ? String(department).trim() : "Operations",
-          avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name.trim())}`,
-          isSignupCompleted: false
-        },
-        include: {
-          roleDefinition: true,
-          manager: { select: { id: true, name: true, role: true } }
-        }
-      });
-      if (targetRole.autoAddToProjects === true) {
-        await addUserToAllExistingProjects(preRegistered.id);
-      }
-      try {
-        const portalUrl = resolvePortalUrl(req, clientPortalUrl);
-        await sendPreRegistrationEmail({
-          to: preRegistered.email,
-          name: preRegistered.name,
-          phone: preRegistered.phone,
-          role: preRegistered.role,
-          department: preRegistered.department,
-          portalUrl
-        });
-      } catch (emailErr) {
-        console.error(
-          "[PreRegister] Failed to send activation invitation email:",
-          emailErr.message || emailErr
-        );
-      }
-      res.status(201).json({
-        message: "User successfully pre-registered. They can now complete account creation using their email and phone.",
-        user: {
-          id: preRegistered.id,
-          name: preRegistered.name,
-          email: preRegistered.email,
-          phone: preRegistered.phone,
-          role: preRegistered.role,
-          department: preRegistered.department,
-          isSignupCompleted: false,
-          createdAt: preRegistered.createdAt
-        }
-      });
-    } catch (error) {
-      console.error("Pre-registration error:", error);
-      res.status(500).json({ error: "Failed to pre-register user" });
-    }
-  }
-);
 router2.post("/logout", (req, res) => {
   clearSessionCookies(res);
   res.json({ success: true, message: "Logged out successfully" });
@@ -4214,6 +4298,7 @@ router2.patch(
           updatedAt: true
         }
       });
+      invalidateAuthUserCache(userId);
       res.json({
         message: "Profile updated successfully.",
         user: updatedUser
@@ -4239,8 +4324,13 @@ import { Router as Router3 } from "express";
 // lib/validators.ts
 import { z } from "zod";
 var TaskFrequencySchema = z.enum(["ONCE", "ONE_TIME", "DAILY", "WEEKLY"]);
+var TaskDescriptionSchema = z.union([
+  z.string().trim().max(5e3, "Description cannot exceed 5000 characters").transform((val) => val.length === 0 ? null : val),
+  z.null()
+]).optional();
 var TaskCreateSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters"),
+  description: TaskDescriptionSchema,
   phaseId: z.string().min(1, "Phase is required"),
   assigneeId: z.string().nullable().optional(),
   assigneeIds: z.array(z.string().min(1)).max(50).optional(),
@@ -4271,8 +4361,10 @@ var TaskCreateSchema = z.object({
 );
 var TaskUpdateSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters").optional(),
+  description: TaskDescriptionSchema,
   phaseId: z.string().min(1, "Phase is required").optional(),
   assigneeId: z.string().nullable().optional(),
+  assigneeIds: z.array(z.string().min(1)).max(50).optional(),
   priority: z.enum(["Low", "Normal", "High"]).optional(),
   plannedStart: z.string().or(z.date()).optional(),
   plannedEnd: z.string().or(z.date()).optional(),
@@ -4306,6 +4398,7 @@ var TaskUpdateSchema = z.object({
 );
 var BulkTaskItemSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters"),
+  description: TaskDescriptionSchema,
   assigneeId: z.string().nullable().optional(),
   assigneeIds: z.array(z.string().min(1)).max(50).optional(),
   priority: z.enum(["Low", "Normal", "High"]).optional().default("Normal"),
@@ -4331,10 +4424,20 @@ var PhaseCreateSchema = z.object({
   (data) => {
     const start = new Date(data.plannedStart).getTime();
     const end = new Date(data.plannedEnd).getTime();
+    return !Number.isNaN(start) && !Number.isNaN(end);
+  },
+  {
+    message: "Invalid phase start or end date",
+    path: ["plannedStart"]
+  }
+).refine(
+  (data) => {
+    const start = new Date(data.plannedStart).getTime();
+    const end = new Date(data.plannedEnd).getTime();
     return end >= start;
   },
   {
-    message: "Planned end date cannot precede planned start date",
+    message: "End date cannot be earlier than start date.",
     path: ["plannedEnd"]
   }
 );
@@ -4466,10 +4569,20 @@ var ProjectCreateSchema = z.object({
   (data) => {
     const start = new Date(data.startDate).getTime();
     const end = new Date(data.endDate).getTime();
+    return !Number.isNaN(start) && !Number.isNaN(end);
+  },
+  {
+    message: "Invalid project start or end date",
+    path: ["startDate"]
+  }
+).refine(
+  (data) => {
+    const start = new Date(data.startDate).getTime();
+    const end = new Date(data.endDate).getTime();
     return end >= start;
   },
   {
-    message: "Project end date cannot precede start date",
+    message: "End date cannot be earlier than start date.",
     path: ["endDate"]
   }
 );
@@ -4484,6 +4597,20 @@ var ProjectCharterUpdateSchema = z.object({
   logoUrl: logoUrlSchema
 }).refine(
   (data) => {
+    if (data.startDate !== void 0 && Number.isNaN(new Date(data.startDate).getTime())) {
+      return false;
+    }
+    if (data.endDate !== void 0 && Number.isNaN(new Date(data.endDate).getTime())) {
+      return false;
+    }
+    return true;
+  },
+  {
+    message: "Invalid project start or end date",
+    path: ["startDate"]
+  }
+).refine(
+  (data) => {
     if (data.startDate && data.endDate) {
       const start = new Date(data.startDate).getTime();
       const end = new Date(data.endDate).getTime();
@@ -4492,7 +4619,7 @@ var ProjectCharterUpdateSchema = z.object({
     return true;
   },
   {
-    message: "Project end date cannot precede start date",
+    message: "End date cannot be earlier than start date.",
     path: ["endDate"]
   }
 );
@@ -4546,10 +4673,12 @@ function resolveEffectiveRank(user) {
   return 3;
 }
 var router3 = Router3();
+router3.use(requireTenantContext);
 var taskListSelect = {
   id: true,
   phaseId: true,
   title: true,
+  description: true,
   assigneeId: true,
   createdById: true,
   priority: true,
@@ -4608,7 +4737,7 @@ router3.get("/", async (req, res) => {
     }
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, phaseId, assigneeId, scope, state, priority, hasRiskFlag, search, sortBy, sortOrder } = req.query;
-    const where = {};
+    const where = { companyId: req.tenantId };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -4694,7 +4823,7 @@ router3.get("/summary", async (req, res) => {
     }
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, assigneeId, scope } = req.query;
-    const where = {};
+    const where = { companyId: req.tenantId };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -4771,8 +4900,8 @@ router3.get("/:id", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       select: {
         id: true,
         phaseId: true,
@@ -4852,8 +4981,8 @@ router3.get("/:id", async (req, res) => {
     }
     let blockingTask = null;
     if (task.dependsOn) {
-      blockingTask = await prisma.task.findUnique({
-        where: { id: task.dependsOn },
+      blockingTask = await prisma.task.findFirst({
+        where: { id: task.dependsOn, companyId: req.tenantId },
         select: { id: true, title: true, state: true }
       });
     }
@@ -4873,12 +5002,13 @@ router3.post("/", async (req, res) => {
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
-    const phase = await prisma.phase.findUnique({
-      where: { id: validation.data.phaseId },
+    const companyId = req.tenantId;
+    const phase = await prisma.phase.findFirst({
+      where: { id: validation.data.phaseId, project: { companyId } },
       include: { project: true }
     });
     if (!phase) {
-      return res.status(400).json({ error: "Phase does not exist." });
+      return res.status(404).json({ error: "Phase does not exist." });
     }
     if (!canViewProject(ctx, phase.projectId)) {
       return res.status(403).json({
@@ -4922,9 +5052,17 @@ router3.post("/", async (req, res) => {
     );
     const nonNullAssigneeIds = targetAssigneeIds.filter((id) => Boolean(id));
     if (nonNullAssigneeIds.length > 0) {
+      const validAssignees = await prisma.user.findMany({
+        where: { id: { in: nonNullAssigneeIds }, companyId, deletedAt: null },
+        select: { id: true }
+      });
+      if (validAssignees.length !== nonNullAssigneeIds.length) {
+        return res.status(400).json({ error: "One or more assignees do not belong to this company." });
+      }
       const now = /* @__PURE__ */ new Date();
       const activeLeave = await prisma.leaveRequest.findFirst({
         where: {
+          companyId,
           requestedBy: { in: nonNullAssigneeIds },
           status: "Approved",
           OR: [
@@ -4940,13 +5078,28 @@ router3.post("/", async (req, res) => {
         });
       }
     }
+    if (validation.data.dependsOn) {
+      const depTask = await prisma.task.findFirst({
+        where: {
+          id: validation.data.dependsOn,
+          companyId,
+          phase: { projectId: phase.projectId }
+        },
+        select: { id: true }
+      });
+      if (!depTask) {
+        return res.status(400).json({ error: "Blocking dependency task does not exist in this project." });
+      }
+    }
     const createdTasks = await prisma.$transaction(async (tx) => {
       const created = [];
       for (const targetAssigneeId of targetAssigneeIds) {
         const t = await tx.task.create({
           data: {
+            companyId,
             phaseId: validation.data.phaseId,
             title: validation.data.title,
+            description: validation.data.description ?? null,
             assigneeId: targetAssigneeId,
             createdById: ctx.userId,
             priority: validation.data.priority,
@@ -5007,6 +5160,7 @@ router3.post("/", async (req, res) => {
     for (const t of assignedTasks) {
       try {
         await createNotification({
+          companyId,
           userId: t.assigneeId,
           projectId: phase.projectId,
           title: "New Task Assigned",
@@ -5069,6 +5223,7 @@ router3.post("/", async (req, res) => {
           const memberRank = resolveEffectiveRank(memberUser);
           if (memberRank < ctx.roleRank) {
             await createNotification({
+              companyId,
               userId: memberId,
               projectId: phase.projectId,
               title: "New Self-Assigned Task",
@@ -5099,8 +5254,8 @@ router3.patch("/:id", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5111,6 +5266,7 @@ router3.patch("/:id", async (req, res) => {
         error: "Forbidden: You can only update tasks assigned to you, your subordinates, or on projects you manage."
       });
     }
+    const companyId = req.tenantId;
     const validation = TaskUpdateSchema.safeParse(req.body);
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
@@ -5124,10 +5280,48 @@ router3.patch("/:id", async (req, res) => {
     if (parsedEnd.invalid) {
       return res.status(400).json({ error: "Invalid end date format." });
     }
+    const incomingAssigneeIds = Array.isArray(rawData.assigneeIds) ? Array.from(new Set(rawData.assigneeIds.filter((id) => typeof id === "string" && id.trim()))) : void 0;
     const data = { ...rawData };
+    delete data.companyId;
     delete data.startDate;
     delete data.endDate;
     delete data.dueDate;
+    delete data.assigneeIds;
+    let effectiveProjectId = task.phase.projectId;
+    if (data.phaseId && data.phaseId !== task.phaseId) {
+      const targetPhase = await prisma.phase.findFirst({
+        where: { id: String(data.phaseId), project: { companyId } },
+        select: { id: true, projectId: true }
+      });
+      if (!targetPhase) {
+        return res.status(400).json({ error: "Target phase does not belong to this company." });
+      }
+      if (targetPhase.projectId !== task.phase.projectId) {
+        return res.status(403).json({ error: "Moving tasks across projects is not permitted." });
+      }
+      effectiveProjectId = targetPhase.projectId;
+    }
+    if (data.dependsOn !== void 0 && data.dependsOn !== null && String(data.dependsOn).trim() !== "") {
+      const depId = String(data.dependsOn).trim();
+      if (depId === task.id) {
+        return res.status(400).json({ error: "A task cannot depend on itself." });
+      }
+      const depTask = await prisma.task.findFirst({
+        where: {
+          id: depId,
+          companyId,
+          phase: { projectId: effectiveProjectId }
+        },
+        select: { id: true }
+      });
+      if (!depTask) {
+        return res.status(400).json({ error: "Blocking dependency task does not exist in this project." });
+      }
+      data.dependsOn = depId;
+    }
+    if (incomingAssigneeIds !== void 0) {
+      data.assigneeId = incomingAssigneeIds.length > 0 ? incomingAssigneeIds[0] : null;
+    }
     if (parsedStart.date) data.plannedStart = parsedStart.date;
     if (parsedEnd.date) data.plannedEnd = parsedEnd.date;
     if (data.frequency !== void 0) {
@@ -5138,7 +5332,8 @@ router3.patch("/:id", async (req, res) => {
     if (effectiveEnd.getTime() < effectiveStart.getTime()) {
       return res.status(400).json({ error: "End date cannot be earlier than start date." });
     }
-    if (data.assigneeId !== void 0 && data.assigneeId !== task.assigneeId) {
+    const isChangingAssignees = data.assigneeId !== void 0 && data.assigneeId !== task.assigneeId || incomingAssigneeIds !== void 0 && incomingAssigneeIds.length > 1;
+    if (isChangingAssignees) {
       if (!canAssignProjectTasks(ctx, task.phase.project)) {
         return res.status(403).json({
           error: "Forbidden: Only authorized project managers or executives can reassign tasks."
@@ -5157,18 +5352,27 @@ router3.patch("/:id", async (req, res) => {
       );
     }
     if (data.state === "Completed" && task.state !== "Completed") {
-      const completionCheck = await verifyTaskCompletion(task.id);
+      const completionCheck = await verifyTaskCompletion(task.id, companyId);
       if (!completionCheck.allowed) {
         return res.status(400).json({ error: completionCheck.reason });
       }
     }
-    if (data.assigneeId && data.assigneeId !== task.assigneeId) {
+    const allTargetAssigneeIds = incomingAssigneeIds && incomingAssigneeIds.length > 0 ? incomingAssigneeIds : data.assigneeId ? [data.assigneeId] : [];
+    if (allTargetAssigneeIds.length > 0) {
+      const validAssignees = await prisma.user.findMany({
+        where: { id: { in: allTargetAssigneeIds }, companyId, deletedAt: null },
+        select: { id: true }
+      });
+      if (validAssignees.length !== allTargetAssigneeIds.length) {
+        return res.status(400).json({ error: "One or more assignees do not belong to this company." });
+      }
       const now = /* @__PURE__ */ new Date();
       const taskStart = data.plannedStart ? new Date(data.plannedStart) : task.plannedStart;
       const taskEnd = data.plannedEnd ? new Date(data.plannedEnd) : task.plannedEnd;
       const activeLeave = await prisma.leaveRequest.findFirst({
         where: {
-          requestedBy: data.assigneeId,
+          companyId,
+          requestedBy: { in: allTargetAssigneeIds },
           status: "Approved",
           OR: [
             { startDate: { lte: now }, endDate: { gte: now } },
@@ -5183,38 +5387,70 @@ router3.patch("/:id", async (req, res) => {
         });
       }
     }
-    const updated = await prisma.task.update({
-      where: { id: task.id },
-      data,
-      include: {
-        assignee: { select: { id: true, name: true, avatarUrl: true } },
-        createdBy: { select: { id: true, name: true } },
-        qualityChecks: true
-      }
-    });
-    if (updated.assigneeId) {
-      await prisma.projectMembership.upsert({
-        where: {
-          projectId_userId: {
-            projectId: task.phase.project.id,
-            userId: updated.assigneeId
-          }
-        },
-        update: {},
-        create: {
-          projectId: task.phase.project.id,
-          userId: updated.assigneeId,
-          role: "Member"
+    const extraAssigneeIds = incomingAssigneeIds && incomingAssigneeIds.length > 1 ? incomingAssigneeIds.slice(1) : [];
+    const { updated, createdTasks } = await prisma.$transaction(async (tx) => {
+      const updatedTask = await tx.task.update({
+        where: { id: task.id },
+        data,
+        include: {
+          assignee: { select: { id: true, name: true, avatarUrl: true } },
+          createdBy: { select: { id: true, name: true } },
+          qualityChecks: true
         }
       });
-    }
-    res.json(updated);
+      const extraCreated = [];
+      for (const extraAssigneeId of extraAssigneeIds) {
+        const created = await tx.task.create({
+          data: {
+            companyId,
+            phaseId: updatedTask.phaseId,
+            title: updatedTask.title,
+            description: updatedTask.description,
+            assigneeId: extraAssigneeId,
+            createdById: updatedTask.createdById ?? ctx.userId,
+            priority: updatedTask.priority,
+            plannedStart: updatedTask.plannedStart,
+            plannedEnd: updatedTask.plannedEnd,
+            plannedHours: updatedTask.plannedHours,
+            frequency: updatedTask.frequency,
+            dailyHours: updatedTask.dailyHours,
+            dependsOn: updatedTask.dependsOn,
+            isBaselined: updatedTask.isBaselined,
+            state: updatedTask.state
+          },
+          include: {
+            assignee: { select: { id: true, name: true, avatarUrl: true } },
+            createdBy: { select: { id: true, name: true } },
+            qualityChecks: true
+          }
+        });
+        extraCreated.push(created);
+      }
+      for (const uid of allTargetAssigneeIds) {
+        await tx.projectMembership.upsert({
+          where: {
+            projectId_userId: {
+              projectId: task.phase.project.id,
+              userId: uid
+            }
+          },
+          update: {},
+          create: {
+            projectId: task.phase.project.id,
+            userId: uid,
+            role: "Member"
+          }
+        });
+      }
+      return { updated: updatedTask, createdTasks: extraCreated };
+    });
+    res.json({ ...updated, createdTasks });
   } catch (error) {
     console.error("Failed to update task:", error);
     res.status(500).json({ error: "Failed to update task" });
   }
 });
-async function verifyTaskCompletion(taskId) {
+async function verifyTaskCompletion(taskId, companyId) {
   const incompleteChecks = await prisma.qualityCheck.findMany({
     where: {
       taskId,
@@ -5229,12 +5465,12 @@ async function verifyTaskCompletion(taskId) {
       reason: `Cannot mark task complete: mandatory quality check(s) incomplete: ${checkNames}.`
     };
   }
-  const task = await prisma.task.findUnique({
-    where: { id: taskId }
+  const task = await prisma.task.findFirst({
+    where: { id: taskId, companyId }
   });
   if (task?.dependsOn) {
-    const blockingTask = await prisma.task.findUnique({
-      where: { id: task.dependsOn }
+    const blockingTask = await prisma.task.findFirst({
+      where: { id: task.dependsOn, companyId }
     });
     if (blockingTask && blockingTask.state !== "Completed") {
       return {
@@ -5256,8 +5492,8 @@ router3.post("/:id/state", async (req, res) => {
     if (!["Not started", "In progress", "Blocked", "Completed"].includes(state)) {
       return res.status(400).json({ error: "Invalid task state" });
     }
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5269,7 +5505,7 @@ router3.post("/:id/state", async (req, res) => {
       });
     }
     if (state === "Completed") {
-      const check = await verifyTaskCompletion(task.id);
+      const check = await verifyTaskCompletion(task.id, req.tenantId);
       if (!check.allowed) {
         return res.status(400).json({ error: check.reason });
       }
@@ -5295,8 +5531,8 @@ router3.post("/:id/daily-toggle", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5327,7 +5563,7 @@ router3.post("/:id/daily-toggle", async (req, res) => {
     let nextState = task.state;
     if (!alreadyDone) {
       if (nextDates.length >= totalDays) {
-        const check = await verifyTaskCompletion(task.id);
+        const check = await verifyTaskCompletion(task.id, req.tenantId);
         if (check.allowed) nextState = "Completed";
         else if (task.state === "Not started") nextState = "In progress";
       } else if (task.state === "Not started") {
@@ -5363,8 +5599,8 @@ router3.post("/:id/risk-flag", async (req, res) => {
     }
     const ctx = await getUserHierarchyContext(user.id);
     const { reason, severity = "Medium" } = req.body;
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5422,8 +5658,8 @@ router3.delete("/:id/risk-flag", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5460,8 +5696,8 @@ router3.post("/:id/quality-checks", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5495,8 +5731,8 @@ router3.post("/quality-checks/:id/toggle", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const check = await prisma.qualityCheck.findUnique({
-      where: { id: req.params.id },
+    const check = await prisma.qualityCheck.findFirst({
+      where: { id: req.params.id, task: { companyId: req.tenantId } },
       include: { task: { include: { phase: { include: { project: true } } } } }
     });
     if (!check) {
@@ -5530,8 +5766,8 @@ router3.delete("/:id", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const task = await prisma.task.findUnique({
-      where: { id: req.params.id },
+    const task = await prisma.task.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
     if (!task) {
@@ -5543,7 +5779,7 @@ router3.delete("/:id", async (req, res) => {
       });
     }
     await prisma.task.updateMany({
-      where: { dependsOn: task.id },
+      where: { dependsOn: task.id, companyId: req.tenantId },
       data: { dependsOn: null }
     });
     await prisma.qualityCheck.deleteMany({
@@ -5583,10 +5819,11 @@ async function handleBulkCreatePhaseTasks(req, res) {
     if (!user) {
       return res.status(401).json({ error: "Unauthorized" });
     }
+    const companyId = req.tenantId;
     const { projectId, phaseId } = req.params;
     const ctx = await getUserHierarchyContext(user.id);
     const phase = await prisma.phase.findFirst({
-      where: { id: phaseId, projectId },
+      where: { id: phaseId, projectId, project: { companyId } },
       include: {
         project: {
           include: {
@@ -5630,6 +5867,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
     const [activeUsers, approvedLeaves] = await Promise.all([
       referencedArray.length > 0 ? prisma.user.findMany({
         where: {
+          companyId,
           id: { in: referencedArray },
           deletedAt: null,
           isSignupCompleted: true
@@ -5638,6 +5876,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
       }) : Promise.resolve([]),
       referencedArray.length > 0 ? prisma.leaveRequest.findMany({
         where: {
+          companyId,
           requestedBy: { in: referencedArray },
           status: "Approved"
         },
@@ -5721,6 +5960,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
       preparedRows.push({
         rowIndex: i,
         title: item.title,
+        description: item.description ?? null,
         priority: item.priority || "Normal",
         startDt,
         endDt,
@@ -5731,10 +5971,44 @@ async function handleBulkCreatePhaseTasks(req, res) {
         targetAssigneeIds
       });
     }
+    const requestedDepIds = Array.from(
+      new Set(
+        preparedRows.map((r) => r.dependsOn).filter((id) => typeof id === "string" && id.trim().length > 0)
+      )
+    );
+    if (requestedDepIds.length > 0) {
+      const validDeps = await prisma.task.findMany({
+        where: {
+          id: { in: requestedDepIds },
+          companyId,
+          phase: { projectId: phase.projectId }
+        },
+        select: { id: true }
+      });
+      const validDepSet = new Set(validDeps.map((d) => d.id));
+      for (const row of preparedRows) {
+        if (row.dependsOn && !validDepSet.has(row.dependsOn)) {
+          rowErrors.push({
+            rowIndex: row.rowIndex,
+            title: row.title,
+            error: "Blocking dependency task does not exist in this project."
+          });
+        }
+      }
+    }
     if (rowErrors.length > 0) {
       return res.status(400).json({
         error: `Validation failed on ${rowErrors.length} task row(s).`,
         rowErrors
+      });
+    }
+    const totalPlannedCreations = preparedRows.reduce(
+      (sum, row) => sum + row.targetAssigneeIds.length,
+      0
+    );
+    if (totalPlannedCreations > 25) {
+      return res.status(400).json({
+        error: "Bulk request exceeds the maximum limit of 25 tasks."
       });
     }
     const allAssigneeIdsToEnsureMembership = Array.from(
@@ -5750,8 +6024,10 @@ async function handleBulkCreatePhaseTasks(req, res) {
         for (const targetAssigneeId of row.targetAssigneeIds) {
           const t = await tx.task.create({
             data: {
+              companyId,
               phaseId: phase.id,
               title: row.title,
+              description: row.description,
               assigneeId: targetAssigneeId,
               createdById: ctx.userId,
               priority: row.priority,
@@ -5812,6 +6088,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
     for (const t of assignedTasks) {
       try {
         await createNotification({
+          companyId,
           userId: t.assigneeId,
           projectId: phase.projectId,
           title: "New Task Assigned",
@@ -6023,6 +6300,7 @@ function calculateBudgetHealth(params) {
 // server/routes/projects.ts
 init_authorizationService();
 var router4 = Router4();
+router4.use(requireTenantContext);
 var ALLOWED_LOGO_MIME_TYPES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp"]);
 var logoUpload = multer({
   storage: multer.memoryStorage(),
@@ -6101,7 +6379,7 @@ router4.get("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const whereClause = ctx.isExecutive ? {} : { id: { in: ctx.authorizedProjectIds } };
+    const whereClause = ctx.isExecutive ? { companyId: req.tenantId } : { companyId: req.tenantId, id: { in: ctx.authorizedProjectIds } };
     if (req.query.minimal === "true") {
       const minimalProjects = await prisma.project.findMany({
         where: whereClause,
@@ -6247,16 +6525,20 @@ router4.post("/", requireAuth, requirePermission("add_project"), async (req, res
     const effectiveContingency = hasBudgetAccess ? Number(contingency) : 0;
     let designatedOwnerId = user.id;
     if (ctx.isExecutive && validation.data.ownerId) {
-      const targetUser = await prisma.user.findUnique({ where: { id: validation.data.ownerId } });
-      if (targetUser) {
-        designatedOwnerId = targetUser.id;
+      const targetUser = await prisma.user.findFirst({
+        where: { id: validation.data.ownerId, companyId: req.tenantId, deletedAt: null }
+      });
+      if (!targetUser) {
+        return res.status(400).json({ error: "Designated project owner does not belong to this company." });
       }
+      designatedOwnerId = targetUser.id;
     }
     const start = new Date(startDate);
     const end = new Date(endDate);
     const project = await prisma.$transaction(async (tx) => {
       const p = await tx.project.create({
         data: {
+          companyId: req.tenantId,
           name,
           goal,
           sponsor,
@@ -6285,7 +6567,7 @@ router4.post("/", requireAuth, requirePermission("add_project"), async (req, res
           }
         });
       }
-      await addAutoJoinRoleUsersToProject(tx, p.id);
+      await addAutoJoinRoleUsersToProject(tx, p.id, req.tenantId);
       if (subProjects && subProjects.length > 0) {
         const seenNames = /* @__PURE__ */ new Set();
         const uniqueSubProjects = [];
@@ -6346,7 +6628,7 @@ router4.post("/logo", requireAuth, fileUploadLimiter, async (req, res) => {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const canAdd = await hasPermission(user, "add_project");
-    const ownsProject = ctx.isExecutive || ctx.bypassPermissions || canAdd ? true : await prisma.project.count({ where: { ownerId: user.id } }) > 0;
+    const ownsProject = ctx.isExecutive || ctx.bypassPermissions || canAdd ? true : await prisma.project.count({ where: { companyId: req.tenantId, ownerId: user.id } }) > 0;
     if (!ownsProject) {
       return res.status(403).json({ error: "Forbidden: You are not authorized to upload project logos." });
     }
@@ -6437,8 +6719,8 @@ router4.get("/:id", requireAuth, async (req, res) => {
     if (!canViewProject(ctx, req.params.id)) {
       return res.status(403).json({ error: "Forbidden: You do not have access to this project" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: {
         owner: {
           select: {
@@ -6552,8 +6834,8 @@ router4.get("/:id/summary", requireAuth, async (req, res) => {
     if (!canViewProject(ctx, req.params.id)) {
       return res.status(403).json({ error: "Forbidden: You do not have access to this project" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       select: {
         id: true,
         name: true,
@@ -6648,8 +6930,8 @@ router4.patch("/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { owner: true }
     });
     if (!project) {
@@ -6670,8 +6952,11 @@ router4.patch("/:id", requireAuth, async (req, res) => {
     const data = validation.data;
     const newStart = data.startDate ? new Date(data.startDate) : project.startDate;
     const newEnd = data.endDate ? new Date(data.endDate) : project.endDate;
+    if (Number.isNaN(newStart.getTime()) || Number.isNaN(newEnd.getTime())) {
+      return res.status(400).json({ error: "Invalid project start or end date." });
+    }
     if (newEnd.getTime() < newStart.getTime()) {
-      return res.status(400).json({ error: "Project end date cannot precede start date" });
+      return res.status(400).json({ error: "End date cannot be earlier than start date." });
     }
     const updateData = {};
     const changeLogs = [];
@@ -6822,8 +7107,8 @@ router4.post("/:id/status-override", requireAuth, async (req, res) => {
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id }
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
@@ -6868,8 +7153,8 @@ router4.delete("/:id/status-override", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id }
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
@@ -6894,7 +7179,7 @@ router4.get("/:id/members", requireAuth, async (req, res) => {
       return res.status(403).json({ error: "Forbidden: You do not have access to view this project." });
     }
     const memberships = await prisma.projectMembership.findMany({
-      where: { projectId: req.params.id },
+      where: { projectId: req.params.id, project: { companyId: req.tenantId } },
       include: {
         user: {
           select: {
@@ -6919,8 +7204,8 @@ router4.patch("/:id/transfer-ownership", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: {
         owner: { select: { id: true, name: true, deletedAt: true } }
       }
@@ -7026,8 +7311,8 @@ router4.post("/:id/members", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id }
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
@@ -7059,7 +7344,7 @@ router4.post("/:id/members", requireAuth, async (req, res) => {
     }
     const cleanRole = typeof role === "string" && role.trim() ? role.trim() : "Member";
     const targetUsers = await prisma.user.findMany({
-      where: { id: { in: normalizedIds } },
+      where: { id: { in: normalizedIds }, companyId: req.tenantId },
       select: { id: true, deletedAt: true, isSignupCompleted: true }
     });
     const targetUserMap = new Map(targetUsers.map((u) => [u.id, u]));
@@ -7143,8 +7428,8 @@ router4.get("/:id/member-candidates", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       select: {
         id: true,
         ownerId: true,
@@ -7166,6 +7451,7 @@ router4.get("/:id/member-candidates", requireAuth, async (req, res) => {
     );
     const candidates = await prisma.user.findMany({
       where: {
+        companyId: req.tenantId,
         deletedAt: null,
         isSignupCompleted: true,
         id: { notIn: excludedIds }
@@ -7188,8 +7474,8 @@ router4.patch("/:id/members/:userId", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id }
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
@@ -7205,8 +7491,8 @@ router4.patch("/:id/members/:userId", requireAuth, async (req, res) => {
     if (!rawRole) {
       return res.status(400).json({ error: "role is required" });
     }
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       select: { id: true, deletedAt: true }
     });
     if (!targetUser || targetUser.deletedAt) {
@@ -7231,8 +7517,8 @@ router4.delete("/:id/members/:userId", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id }
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
@@ -7244,14 +7530,14 @@ router4.delete("/:id/members/:userId", requireAuth, async (req, res) => {
     if (targetUserId === project.ownerId) {
       return res.status(400).json({ error: "Transfer project ownership before removing the owner." });
     }
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
       return res.status(404).json({ error: "Target user not found" });
     }
-    const targetIsLeadership = targetUser.role === "CEO" || targetUser.role === "CTO" || Boolean(targetUser.roleDefinition?.isExecutive) || Boolean(targetUser.roleDefinition?.bypassPermissions) || targetUser.roleDefinition?.rank !== void 0 && targetUser.roleDefinition.rank <= 2 || Boolean(targetUser.roleDefinition?.autoAddToProjects);
+    const targetIsLeadership = Boolean(targetUser.roleDefinition?.isExecutive) || Boolean(targetUser.roleDefinition?.bypassPermissions) || targetUser.roleDefinition?.rank !== void 0 && targetUser.roleDefinition.rank <= 2 || Boolean(targetUser.roleDefinition?.autoAddToProjects);
     if (!ctx.isExecutive && !ctx.bypassPermissions && targetIsLeadership) {
       return res.status(403).json({
         error: "Forbidden: Project owners cannot remove executive leadership (CEO / CTO) from project membership."
@@ -7273,7 +7559,7 @@ router4.get("/:id/sub-projects", requireAuth, async (req, res) => {
       return res.status(403).json({ error: "Forbidden: You do not have access to view this project." });
     }
     const subProjects = await prisma.subProject.findMany({
-      where: { projectId: req.params.id },
+      where: { projectId: req.params.id, project: { companyId: req.tenantId } },
       orderBy: { createdAt: "asc" },
       include: { _count: { select: { issues: true } } }
     });
@@ -7286,7 +7572,7 @@ router4.post("/:id/sub-projects", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({ where: { id: req.params.id } });
+    const project = await prisma.project.findFirst({ where: { id: req.params.id, companyId: req.tenantId } });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
     }
@@ -7328,7 +7614,7 @@ router4.patch("/:id/sub-projects/:subProjectId", requireAuth, async (req, res) =
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({ where: { id: req.params.id } });
+    const project = await prisma.project.findFirst({ where: { id: req.params.id, companyId: req.tenantId } });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
     }
@@ -7377,7 +7663,7 @@ router4.delete("/:id/sub-projects/:subProjectId", requireAuth, async (req, res) 
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({ where: { id: req.params.id } });
+    const project = await prisma.project.findFirst({ where: { id: req.params.id, companyId: req.tenantId } });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
     }
@@ -7401,8 +7687,8 @@ router4.get("/:id/assignable-members", requireAuth, async (req, res) => {
     if (!canViewProject(ctx, req.params.id)) {
       return res.status(403).json({ error: "Forbidden: You do not have access to view this project." });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       select: {
         ownerId: true,
         memberships: { select: { userId: true } }
@@ -7416,6 +7702,7 @@ router4.get("/:id/assignable-members", requireAuth, async (req, res) => {
     );
     const activeMembers = await prisma.user.findMany({
       where: {
+        companyId: req.tenantId,
         id: { in: candidateIds },
         deletedAt: null,
         isSignupCompleted: true
@@ -7442,6 +7729,7 @@ init_prisma();
 import { Router as Router5 } from "express";
 init_authorizationService();
 var router5 = Router5();
+router5.use(requireTenantContext);
 router5.post("/projects/:projectId/phases", requireAuth, async (req, res) => {
   try {
     const { projectId } = req.params;
@@ -7451,8 +7739,8 @@ router5.post("/projects/:projectId/phases", requireAuth, async (req, res) => {
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
       include: { phases: true }
     });
     if (!project) {
@@ -7506,8 +7794,8 @@ router5.patch("/phases/:id", requireAuth, async (req, res) => {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const { name, plannedStart, plannedEnd } = req.body;
-    const phase = await prisma.phase.findUnique({
-      where: { id },
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!phase) {
@@ -7534,12 +7822,24 @@ router5.patch("/phases/:id", requireAuth, async (req, res) => {
       }
       updateData.name = name;
     }
-    if (plannedStart) updateData.plannedStart = new Date(plannedStart);
-    if (plannedEnd) updateData.plannedEnd = new Date(plannedEnd);
-    if (updateData.plannedStart && updateData.plannedEnd) {
-      if (new Date(updateData.plannedEnd).getTime() < new Date(updateData.plannedStart).getTime()) {
-        return res.status(400).json({ error: "Planned end date cannot precede planned start date." });
+    if (plannedStart !== void 0) {
+      const parsedStart = new Date(plannedStart);
+      if (Number.isNaN(parsedStart.getTime())) {
+        return res.status(400).json({ error: "Invalid planned start date." });
       }
+      updateData.plannedStart = parsedStart;
+    }
+    if (plannedEnd !== void 0) {
+      const parsedEnd = new Date(plannedEnd);
+      if (Number.isNaN(parsedEnd.getTime())) {
+        return res.status(400).json({ error: "Invalid planned end date." });
+      }
+      updateData.plannedEnd = parsedEnd;
+    }
+    const effectiveStart = updateData.plannedStart ?? phase.plannedStart;
+    const effectiveEnd = updateData.plannedEnd ?? phase.plannedEnd;
+    if (effectiveEnd.getTime() < effectiveStart.getTime()) {
+      return res.status(400).json({ error: "End date cannot be earlier than start date." });
     }
     const updated = await prisma.phase.update({
       where: { id },
@@ -7556,8 +7856,8 @@ router5.post("/phases/:id/archive", requireAuth, async (req, res) => {
     const { id } = req.params;
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const phase = await prisma.phase.findUnique({
-      where: { id },
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!phase) {
@@ -7580,8 +7880,8 @@ router5.delete("/phases/:id", requireAuth, async (req, res) => {
     const { id } = req.params;
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const phase = await prisma.phase.findUnique({
-      where: { id },
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!phase) {
@@ -7782,7 +8082,19 @@ async function uploadToS3(params) {
 }
 async function getFromS3(key) {
   if (key.startsWith("http://") || key.startsWith("https://")) {
-    const response = await fetch(key);
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(key);
+    } catch {
+      throw new Error("Invalid remote storage URL");
+    }
+    const extraHosts = (process.env.ALLOWED_EXTERNAL_ASSET_HOSTS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+    const allowedHosts = /* @__PURE__ */ new Set(["res.cloudinary.com", ...extraHosts]);
+    const hostname = parsedUrl.hostname.toLowerCase();
+    if (parsedUrl.protocol !== "https:" || !allowedHosts.has(hostname)) {
+      throw new Error("Blocked remote storage URL host");
+    }
+    const response = await fetch(parsedUrl.toString());
     if (!response.ok) {
       throw new Error(`Failed to retrieve file from remote storage (HTTP ${response.status})`);
     }
@@ -8024,15 +8336,16 @@ function validateEvidenceFile(file) {
     fileType
   };
 }
-function generateEvidenceStorageKey(projectId, originalName, ext) {
+function generateEvidenceStorageKey(tenantId, projectId, originalName, ext) {
   const baseName = path3.basename(originalName, path3.extname(originalName)).replace(/[^a-zA-Z0-9_-]/g, "_").substring(0, 50);
+  const safeTenantId = String(tenantId).replace(/[^a-zA-Z0-9_-]/g, "_");
   const safeProjectId = projectId.replace(/[^a-zA-Z0-9_-]/g, "_");
   const uniqueToken = crypto3.randomUUID();
   const timestamp = Date.now();
-  return `evidence/issues/${safeProjectId}/${timestamp}-${uniqueToken}-${baseName}.${ext}`;
+  return `tenants/${safeTenantId}/issues/${safeProjectId}/${timestamp}-${uniqueToken}-${baseName}.${ext}`;
 }
 async function storeEvidenceAttachment(params) {
-  const s3Key = generateEvidenceStorageKey(params.projectId, params.file.originalname, params.validation.extension);
+  const s3Key = generateEvidenceStorageKey(params.tenantId, params.projectId, params.file.originalname, params.validation.extension);
   return await uploadToS3({
     key: s3Key,
     body: params.file.buffer,
@@ -8054,11 +8367,12 @@ async function cleanupEvidenceFiles(s3Keys) {
 
 // server/routes/issues.ts
 var router6 = Router6();
-async function validateIssueSubProjectAndAssignee(projectId, projectOwnerId, subProjectId, assigneeId) {
+router6.use(requireTenantContext);
+async function validateIssueSubProjectAndAssignee(companyId, projectId, projectOwnerId, subProjectId, assigneeId) {
   let subProjectName = null;
   if (subProjectId) {
     const sp = await prisma.subProject.findFirst({
-      where: { id: subProjectId, projectId },
+      where: { id: subProjectId, projectId, project: { companyId } },
       select: { id: true, name: true }
     });
     if (!sp) {
@@ -8067,8 +8381,8 @@ async function validateIssueSubProjectAndAssignee(projectId, projectOwnerId, sub
     subProjectName = sp.name;
   }
   if (assigneeId) {
-    const targetUser = await prisma.user.findUnique({
-      where: { id: assigneeId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: assigneeId, companyId },
       select: { id: true, deletedAt: true }
     });
     if (!targetUser || targetUser.deletedAt !== null) {
@@ -8102,7 +8416,7 @@ router6.get("/summary", requireAuth, async (req, res) => {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId } = req.query;
-    const where = {};
+    const where = { companyId: req.tenantId };
     if (projectId && projectId !== "ALL") {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -8172,7 +8486,7 @@ router6.get("/", requireAuth, async (req, res) => {
       sortBy = "raisedAt",
       sortOrder = "desc"
     } = req.query;
-    const where = {};
+    const where = { companyId: req.tenantId };
     if (projectId && projectId !== "ALL") {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -8289,7 +8603,7 @@ router6.get("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to fetch issues" });
   }
 });
-router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS), async (req, res) => {
+router6.post("/", requireAuth, fileUploadLimiter, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS), async (req, res) => {
   const uploadedS3Keys = [];
   try {
     const user = req.user;
@@ -8305,17 +8619,19 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
         details: validation.error.format()
       });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: validation.data.projectId }
+    const companyId = req.tenantId;
+    const project = await prisma.project.findFirst({
+      where: { id: validation.data.projectId, companyId }
     });
     if (!project) {
-      return res.status(400).json({ error: "Project not found" });
+      return res.status(404).json({ error: "Project not found" });
     }
     const ctx = await getUserHierarchyContext(user.id);
     if (!canViewProject(ctx, project.id)) {
       return res.status(403).json({ error: "Forbidden: You must have access to the project to raise an issue." });
     }
     const refCheck = await validateIssueSubProjectAndAssignee(
+      companyId,
       project.id,
       project.ownerId,
       validation.data.subProjectId,
@@ -8323,6 +8639,15 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
     );
     if (refCheck.error) {
       return res.status(400).json({ error: refCheck.error });
+    }
+    if (validation.data.taskId) {
+      const targetTask = await prisma.task.findFirst({
+        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        select: { id: true }
+      });
+      if (!targetTask) {
+        return res.status(400).json({ error: "Selected task does not belong to this project." });
+      }
     }
     const files = req.files || [];
     const validatedFilesData = [];
@@ -8336,6 +8661,7 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
     const attachmentsToCreate = [];
     for (const item of validatedFilesData) {
       const uploadResult = await storeEvidenceAttachment({
+        tenantId: companyId,
         projectId: project.id,
         file: item.file,
         validation: item.validation
@@ -8352,6 +8678,7 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
     }
     const issue = await prisma.issue.create({
       data: {
+        companyId,
         projectId: validation.data.projectId,
         subProjectId: validation.data.subProjectId ?? null,
         assigneeId: validation.data.assigneeId ?? null,
@@ -8389,6 +8716,7 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
     if (issue.assigneeId && issue.assigneeId !== user.id) {
       const subLabel = issue.subProject?.name ? ` [${issue.subProject.name}]` : "";
       await createNotification({
+        companyId,
         userId: issue.assigneeId,
         projectId: project.id,
         title: "Issue Assigned",
@@ -8400,15 +8728,15 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
     if (issue.severity === "Critical") {
       const executives = await prisma.user.findMany({
         where: {
-          OR: [
-            { roleDefinition: { isExecutive: true } },
-            { role: "CEO" }
-          ]
+          companyId,
+          deletedAt: null,
+          roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false }
         }
       });
       for (const exec of executives) {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: exec.id,
             projectId: project.id,
             title: "CRITICAL ISSUE RAISED",
@@ -8421,6 +8749,7 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
       if (project.ownerId !== user.id) {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: project.ownerId,
             projectId: project.id,
             title: "Critical Issue on Your Project",
@@ -8443,8 +8772,8 @@ router6.post("/", requireAuth, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS
 router6.get("/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: {
         project: true,
         subProject: { select: { id: true, name: true, type: true } },
@@ -8489,8 +8818,8 @@ router6.get("/:id/attachments/:attachmentId", requireAuth, async (req, res) => {
     const user = req.user;
     const { id: issueId, attachmentId } = req.params;
     const download = req.query.download === "true" || req.query.download === "1";
-    const issue = await prisma.issue.findUnique({
-      where: { id: issueId },
+    const issue = await prisma.issue.findFirst({
+      where: { id: issueId, companyId: req.tenantId },
       include: {
         project: { select: { id: true, ownerId: true } },
         attachments: { where: { id: attachmentId } }
@@ -8518,6 +8847,7 @@ router6.get("/:id/attachments/:attachmentId", requireAuth, async (req, res) => {
     const s3Data = await getFromS3(attachment.s3Key);
     res.setHeader("Content-Type", attachment.mimeType || "application/octet-stream");
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
     const disposition = download ? "attachment" : "inline";
     res.setHeader(
       "Content-Disposition",
@@ -8532,8 +8862,8 @@ router6.get("/:id/attachments/:attachmentId", requireAuth, async (req, res) => {
 router6.patch("/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { project: true }
     });
     if (!issue) {
@@ -8548,6 +8878,7 @@ router6.patch("/:id", requireAuth, async (req, res) => {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
     const refCheck = await validateIssueSubProjectAndAssignee(
+      req.tenantId,
       issue.projectId,
       issue.project.ownerId,
       validation.data.subProjectId,
@@ -8570,6 +8901,7 @@ router6.patch("/:id", requireAuth, async (req, res) => {
     if (validation.data.assigneeId && validation.data.assigneeId !== issue.assigneeId && validation.data.assigneeId !== user.id) {
       const subLabel = updated.subProject?.name ? ` [${updated.subProject.name}]` : "";
       await createNotification({
+        companyId: req.tenantId,
         userId: validation.data.assigneeId,
         projectId: issue.projectId,
         title: "Issue Assigned",
@@ -8586,8 +8918,8 @@ router6.patch("/:id", requireAuth, async (req, res) => {
 router6.post("/:id/close", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { project: true }
     });
     if (!issue) {
@@ -8618,8 +8950,8 @@ router6.post("/:id/reopen", requireAuth, async (req, res) => {
         error: "A non-empty comment explaining the reason is strictly required when reopening an issue."
       });
     }
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { project: true }
     });
     if (!issue) {
@@ -8649,8 +8981,8 @@ router6.post("/:id/reopen", requireAuth, async (req, res) => {
 router6.delete("/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    const issue = await prisma.issue.findUnique({
-      where: { id: req.params.id },
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: {
         attachments: true,
         project: { select: { id: true, ownerId: true } }
@@ -8691,8 +9023,8 @@ router6.delete("/:id/attachments/:attachmentId", requireAuth, async (req, res) =
   try {
     const user = req.user;
     const { id: issueId, attachmentId } = req.params;
-    const issue = await prisma.issue.findUnique({
-      where: { id: issueId },
+    const issue = await prisma.issue.findFirst({
+      where: { id: issueId, companyId: req.tenantId },
       include: {
         project: { select: { id: true, ownerId: true } }
       }
@@ -8708,7 +9040,7 @@ router6.delete("/:id/attachments/:attachmentId", requireAuth, async (req, res) =
       return res.status(403).json({ error: "Forbidden: You do not have permission to delete this attachment." });
     }
     const attachment = await prisma.issueAttachment.findFirst({
-      where: { id: attachmentId, issueId }
+      where: { id: attachmentId, issueId, issue: { companyId: req.tenantId } }
     });
     if (!attachment) {
       return res.status(404).json({ error: "Attachment not found" });
@@ -8735,6 +9067,7 @@ init_prisma();
 import { Router as Router7 } from "express";
 init_authorizationService();
 var router7 = Router7();
+router7.use(requireTenantContext);
 function checkRiskStale(risk) {
   const lastReviewed = new Date(risk.lastReviewedAt).getTime();
   const thirtyDaysMs = 30 * 24 * 60 * 60 * 1e3;
@@ -8753,7 +9086,7 @@ router7.get("/summary", async (req, res) => {
     }
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, includeClosed } = req.query;
-    const where = {};
+    const where = { project: { companyId: req.tenantId } };
     if (projectId && projectId !== "ALL") {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -8822,7 +9155,7 @@ router7.get("/", async (req, res) => {
       sortBy = "severity",
       sortOrder = "desc"
     } = req.query;
-    const where = {};
+    const where = { project: { companyId: req.tenantId } };
     if (projectId && projectId !== "ALL") {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -8919,13 +9252,23 @@ router7.post("/", async (req, res) => {
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: validation.data.projectId }
+    const companyId = req.tenantId;
+    const project = await prisma.project.findFirst({
+      where: { id: validation.data.projectId, companyId }
     });
     if (!project) {
-      return res.status(400).json({ error: "Project not found" });
+      return res.status(404).json({ error: "Project not found" });
     }
-    if (user.role !== "CEO") {
+    if (validation.data.taskId) {
+      const targetTask = await prisma.task.findFirst({
+        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        select: { id: true }
+      });
+      if (!targetTask) {
+        return res.status(400).json({ error: "Selected task does not belong to this project." });
+      }
+    }
+    if (!user.isExecutive) {
       const isOwner = project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: project.id, userId: user.id } }
@@ -8951,10 +9294,17 @@ router7.post("/", async (req, res) => {
       }
     });
     if (risk.severity === "High") {
-      const ceos = await prisma.user.findMany({ where: { role: "CEO" } });
+      const ceos = await prisma.user.findMany({
+        where: {
+          companyId,
+          deletedAt: null,
+          roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false }
+        }
+      });
       for (const ceo of ceos) {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: ceo.id,
             projectId: project.id,
             title: "HIGH RISK REGISTERED",
@@ -8977,14 +9327,14 @@ router7.patch("/:id", async (req, res) => {
     if (!user) {
       return res.status(401).json({ error: "Unauthorized" });
     }
-    const risk = await prisma.risk.findUnique({
-      where: { id: req.params.id },
+    const risk = await prisma.risk.findFirst({
+      where: { id: req.params.id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!risk) {
       return res.status(404).json({ error: "Risk not found" });
     }
-    if (user.role !== "CEO") {
+    if (!user.isExecutive) {
       const isOwner = risk.project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: risk.projectId, userId: user.id } }
@@ -9021,14 +9371,14 @@ router7.post("/:id/close", async (req, res) => {
     if (!user) {
       return res.status(401).json({ error: "Unauthorized" });
     }
-    const risk = await prisma.risk.findUnique({
-      where: { id: req.params.id },
+    const risk = await prisma.risk.findFirst({
+      where: { id: req.params.id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!risk) {
       return res.status(404).json({ error: "Risk not found" });
     }
-    if (user.role !== "CEO") {
+    if (!user.isExecutive) {
       const isOwner = risk.project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: risk.projectId, userId: user.id } }
@@ -9053,6 +9403,7 @@ init_prisma();
 import { Router as Router8 } from "express";
 init_authorizationService();
 var router8 = Router8();
+router8.use(requireTenantContext);
 router8.post("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -9060,8 +9411,8 @@ router8.post("/", requireAuth, async (req, res) => {
     if (!validation.success) {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: validation.data.projectId }
+    const project = await prisma.project.findFirst({
+      where: { id: validation.data.projectId, companyId: req.tenantId }
     });
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
@@ -9103,8 +9454,8 @@ router8.patch("/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const { baselineDate, forecastDate, actualDate, title } = req.body;
-    const milestone = await prisma.milestone.findUnique({
-      where: { id: req.params.id },
+    const milestone = await prisma.milestone.findFirst({
+      where: { id: req.params.id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!milestone) {
@@ -9125,6 +9476,9 @@ router8.patch("/:id", requireAuth, async (req, res) => {
         });
       }
       const bDate = new Date(baselineDate);
+      if (Number.isNaN(bDate.getTime())) {
+        return res.status(400).json({ error: "Invalid milestone baselineDate." });
+      }
       if (bDate.getTime() < pStart || bDate.getTime() > pEnd) {
         return res.status(400).json({
           error: "Milestone baseline date must fall within project schedule window."
@@ -9134,6 +9488,9 @@ router8.patch("/:id", requireAuth, async (req, res) => {
     }
     if (forecastDate) {
       const fDate = new Date(forecastDate);
+      if (Number.isNaN(fDate.getTime())) {
+        return res.status(400).json({ error: "Invalid milestone forecastDate." });
+      }
       if (fDate.getTime() < pStart || fDate.getTime() > pEnd) {
         return res.status(400).json({
           error: "Milestone forecast date must be inside project schedule window."
@@ -9160,6 +9517,9 @@ router8.patch("/:id", requireAuth, async (req, res) => {
     if (actualDate !== void 0) {
       if (actualDate) {
         const aDate = new Date(actualDate);
+        if (Number.isNaN(aDate.getTime())) {
+          return res.status(400).json({ error: "Invalid milestone actualDate." });
+        }
         data.actualDate = aDate;
         await prisma.changeLogEntry.create({
           data: {
@@ -9205,8 +9565,8 @@ router8.patch("/:id", requireAuth, async (req, res) => {
 router8.delete("/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    const milestone = await prisma.milestone.findUnique({
-      where: { id: req.params.id },
+    const milestone = await prisma.milestone.findFirst({
+      where: { id: req.params.id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!milestone) {
@@ -9241,9 +9601,10 @@ var milestones_default = router8;
 
 // server/routes/alerts.ts
 init_prisma();
-init_authorizationService();
 import { Router as Router9 } from "express";
+init_authorizationService();
 var router9 = Router9();
+router9.use(requireTenantContext);
 var alertsCache = /* @__PURE__ */ new Map();
 var inflightAlerts = /* @__PURE__ */ new Map();
 router9.get("/", async (req, res) => {
@@ -9252,16 +9613,18 @@ router9.get("/", async (req, res) => {
     if (!user) {
       return res.status(401).json({ error: "Unauthorized" });
     }
+    const cacheKey = `${req.tenantId}:${user.id}`;
     const now = Date.now();
-    const cached = alertsCache.get(user.id);
+    const cached = alertsCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       return res.json(cached.data);
     }
-    if (inflightAlerts.has(user.id)) {
-      const data = await inflightAlerts.get(user.id);
+    if (inflightAlerts.has(cacheKey)) {
+      const data = await inflightAlerts.get(cacheKey);
       return res.json(data);
     }
     const compilePromise = (async () => {
+      const companyId = req.tenantId;
       const ctx = await getUserHierarchyContext(user.id);
       const visibleProjectIds = ctx.authorizedProjectIds;
       const [
@@ -9272,7 +9635,7 @@ router9.get("/", async (req, res) => {
       ] = await Promise.all([
         // 1. Direct Notifications for user
         prisma.notification.findMany({
-          where: { userId: user.id },
+          where: { companyId, userId: user.id },
           orderBy: { createdAt: "desc" },
           take: 20
         }),
@@ -9282,6 +9645,7 @@ router9.get("/", async (req, res) => {
             mandatory: true,
             checkedAt: null,
             task: {
+              companyId,
               assigneeId: user.id,
               state: { not: "Completed" }
             }
@@ -9296,7 +9660,7 @@ router9.get("/", async (req, res) => {
         }),
         // 3. Consolidated projects query containing tasks, phases, issues, risks, and memberships
         prisma.project.findMany({
-          where: { id: { in: visibleProjectIds } },
+          where: { companyId, id: { in: visibleProjectIds } },
           include: {
             owner: {
               select: {
@@ -9598,6 +9962,7 @@ router9.get("/", async (req, res) => {
       }
       const workloadAllocations = await prisma.allocation.findMany({
         where: {
+          companyId,
           userId: { in: visibleWorkloadUserIds },
           weekStartDate: /* @__PURE__ */ new Date("2026-09-14T00:00:00Z"),
           ...ctx.isExecutive ? {} : { projectId: { in: visibleProjectIds } }
@@ -9673,17 +10038,17 @@ router9.get("/", async (req, res) => {
         notifications
       };
     })();
-    inflightAlerts.set(user.id, compilePromise);
+    inflightAlerts.set(cacheKey, compilePromise);
     try {
       const data = await compilePromise;
-      alertsCache.set(user.id, {
+      alertsCache.set(cacheKey, {
         data,
         expiresAt: Date.now() + 15e3
         // 15s TTL
       });
       res.json(data);
     } finally {
-      inflightAlerts.delete(user.id);
+      inflightAlerts.delete(cacheKey);
     }
   } catch (error) {
     console.error("Failed to compile alerts:", error);
@@ -9696,6 +10061,7 @@ router9.get("/badges", async (req, res) => {
     if (!user) {
       return res.status(401).json({ error: "Unauthorized" });
     }
+    const companyId = req.tenantId;
     const ctx = await getUserHierarchyContext(user.id);
     const visibleProjectIds = ctx.authorizedProjectIds;
     const [
@@ -9707,6 +10073,7 @@ router9.get("/badges", async (req, res) => {
     ] = await Promise.all([
       prisma.issue.count({
         where: {
+          companyId,
           projectId: { in: visibleProjectIds },
           severity: "Critical",
           state: { not: "Closed" }
@@ -9714,6 +10081,7 @@ router9.get("/badges", async (req, res) => {
       }),
       prisma.risk.count({
         where: {
+          project: { companyId },
           projectId: { in: visibleProjectIds },
           severity: "High",
           closedAt: null
@@ -9721,6 +10089,7 @@ router9.get("/badges", async (req, res) => {
       }),
       prisma.task.count({
         where: {
+          companyId,
           hasRiskFlag: true,
           phase: { projectId: { in: visibleProjectIds } },
           state: { not: "Completed" }
@@ -9728,6 +10097,7 @@ router9.get("/badges", async (req, res) => {
       }),
       prisma.task.count({
         where: {
+          companyId,
           state: "Blocked",
           phase: { projectId: { in: visibleProjectIds } }
         }
@@ -9737,6 +10107,7 @@ router9.get("/badges", async (req, res) => {
           mandatory: true,
           checkedAt: null,
           task: {
+            companyId,
             assigneeId: user.id,
             state: { not: "Completed" }
           }
@@ -9760,7 +10131,7 @@ router9.post("/notifications/:id/read", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const notification = await prisma.notification.findFirst({
-      where: { id: req.params.id, userId: user.id }
+      where: { id: req.params.id, companyId: req.tenantId, userId: user.id }
     });
     if (!notification) {
       return res.status(404).json({ error: "Notification not found" });
@@ -9781,6 +10152,7 @@ init_prisma();
 import { Router as Router10 } from "express";
 init_authorizationService();
 var router10 = Router10();
+router10.use(requireTenantContext);
 router10.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -9795,9 +10167,11 @@ router10.get("/summary", requireAuth, async (req, res) => {
     const visibleUserIds = await getVisibleWorkloadUserIds(ctx);
     const weekStart = weekDate;
     const weekEnd = new Date(weekDate.getTime() + 7 * 24 * 60 * 60 * 1e3 - 1);
+    const companyId = req.tenantId;
     const [users, approvedLeaves] = await Promise.all([
       prisma.user.findMany({
         where: {
+          companyId,
           id: { in: visibleUserIds },
           isSignupCompleted: true,
           deletedAt: null
@@ -9806,6 +10180,7 @@ router10.get("/summary", requireAuth, async (req, res) => {
           id: true,
           allocations: {
             where: {
+              companyId,
               weekStartDate: weekDate,
               ...ctx.bypassPermissions || ctx.isExecutive ? {} : { projectId: { in: ctx.authorizedProjectIds } }
             },
@@ -9815,6 +10190,7 @@ router10.get("/summary", requireAuth, async (req, res) => {
           },
           tasks: {
             where: {
+              companyId,
               state: { not: "Completed" },
               ...ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }
             },
@@ -9828,6 +10204,7 @@ router10.get("/summary", requireAuth, async (req, res) => {
       }),
       prisma.leaveRequest.findMany({
         where: {
+          companyId,
           requestedBy: { in: visibleUserIds },
           status: "Approved",
           startDate: { lte: weekEnd },
@@ -9921,9 +10298,11 @@ router10.get("/", requireAuth, async (req, res) => {
     const visibleUserIds = await getVisibleWorkloadUserIds(ctx);
     const weekStart = weekDate;
     const weekEnd = new Date(weekDate.getTime() + 7 * 24 * 60 * 60 * 1e3 - 1);
+    const companyId = req.tenantId;
     const [users, approvedLeaves] = await Promise.all([
       prisma.user.findMany({
         where: {
+          companyId,
           id: { in: visibleUserIds },
           isSignupCompleted: true,
           deletedAt: null
@@ -9937,6 +10316,7 @@ router10.get("/", requireAuth, async (req, res) => {
           avatarUrl: true,
           allocations: {
             where: {
+              companyId,
               weekStartDate: weekDate,
               ...ctx.bypassPermissions || ctx.isExecutive ? {} : { projectId: { in: ctx.authorizedProjectIds } }
             },
@@ -9949,6 +10329,7 @@ router10.get("/", requireAuth, async (req, res) => {
           },
           tasks: {
             where: {
+              companyId,
               state: { not: "Completed" },
               ...ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }
             },
@@ -9965,6 +10346,7 @@ router10.get("/", requireAuth, async (req, res) => {
       // Query APPROVED leaves for visible users during active week (pending requests are never treated as approved absences)
       prisma.leaveRequest.findMany({
         where: {
+          companyId,
           requestedBy: { in: visibleUserIds },
           status: "Approved",
           startDate: { lte: weekEnd },
@@ -10121,8 +10503,17 @@ router10.post("/allocate", requireAuth, async (req, res) => {
     if (!userId || !projectId || !weekStartDate || allocatedHours === void 0) {
       return res.status(400).json({ error: "userId, projectId, weekStartDate, and allocatedHours are required" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const parsedWeekStart = new Date(weekStartDate);
+    if (Number.isNaN(parsedWeekStart.getTime())) {
+      return res.status(400).json({ error: "Invalid weekStartDate." });
+    }
+    const numericHours = Number(allocatedHours);
+    if (!Number.isFinite(numericHours) || numericHours < 0 || numericHours > 168) {
+      return res.status(400).json({ error: "allocatedHours must be a number between 0 and 168." });
+    }
+    const companyId = req.tenantId;
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId },
       select: { ownerId: true }
     });
     if (!project) {
@@ -10140,14 +10531,14 @@ router10.post("/allocate", requireAuth, async (req, res) => {
     }
     const isSelf = userId === ctx.userId;
     const isSubordinate = ctx.allSubordinateIds.includes(userId);
-    const targetUser = await prisma.user.findUnique({
-      where: { id: userId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: userId, companyId, deletedAt: null },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
-      return res.status(404).json({ error: "Target user does not exist" });
+      return res.status(404).json({ error: "Target user does not exist in this company" });
     }
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === "Intern" ? 4 : 3);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
     if (!ctx.bypassPermissions) {
       if (targetBypass && !isSubordinate && !isSelf) {
@@ -10181,17 +10572,18 @@ router10.post("/allocate", requireAuth, async (req, res) => {
         userId_projectId_weekStartDate: {
           userId,
           projectId,
-          weekStartDate: new Date(weekStartDate)
+          weekStartDate: parsedWeekStart
         }
       },
       update: {
-        allocatedHours: Number(allocatedHours)
+        allocatedHours: numericHours
       },
       create: {
+        companyId,
         userId,
         projectId,
-        weekStartDate: new Date(weekStartDate),
-        allocatedHours: Number(allocatedHours)
+        weekStartDate: parsedWeekStart,
+        allocatedHours: numericHours
       },
       include: {
         user: { select: { id: true, name: true } },
@@ -10210,11 +10602,12 @@ var workload_default = router10;
 init_prisma();
 import { Router as Router11 } from "express";
 var router11 = Router11();
+router11.use(requireTenantContext);
 router11.get("/unread-count", requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
     const unreadCount = await prisma.notification.count({
-      where: { userId, isRead: false }
+      where: { companyId: req.tenantId, userId, isRead: false }
     });
     res.json({ unreadCount });
   } catch (error) {
@@ -10226,7 +10619,7 @@ router11.get("/", requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
     const { page, limit, unreadOnly } = req.query;
-    const where = { userId };
+    const where = { companyId: req.tenantId, userId };
     if (unreadOnly === "true" || unreadOnly === "1") {
       where.isRead = false;
     }
@@ -10243,7 +10636,7 @@ router11.get("/", requireAuth, async (req, res) => {
       }),
       prisma.notification.count({ where }),
       prisma.notification.count({
-        where: { userId, isRead: false }
+        where: { companyId: req.tenantId, userId, isRead: false }
       })
     ]);
     res.setHeader("X-Total-Count", String(total));
@@ -10271,7 +10664,7 @@ router11.post("/:id/read", requireAuth, async (req, res) => {
     const { id } = req.params;
     const userId = req.user.id;
     const notification = await prisma.notification.findFirst({
-      where: { id, userId }
+      where: { id, companyId: req.tenantId, userId }
     });
     if (!notification) {
       return res.status(404).json({ error: "Notification not found" });
@@ -10281,7 +10674,7 @@ router11.post("/:id/read", requireAuth, async (req, res) => {
       data: { isRead: true }
     });
     const unreadCount = await prisma.notification.count({
-      where: { userId, isRead: false }
+      where: { companyId: req.tenantId, userId, isRead: false }
     });
     res.json({ notification: updated, unreadCount });
   } catch (error) {
@@ -10293,7 +10686,7 @@ router11.post("/read-all", requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
     await prisma.notification.updateMany({
-      where: { userId, isRead: false },
+      where: { companyId: req.tenantId, userId, isRead: false },
       data: { isRead: true }
     });
     res.json({ success: true, unreadCount: 0 });
@@ -10307,7 +10700,7 @@ router11.delete("/:id", requireAuth, async (req, res) => {
     const { id } = req.params;
     const userId = req.user.id;
     const notification = await prisma.notification.findFirst({
-      where: { id, userId }
+      where: { id, companyId: req.tenantId, userId }
     });
     if (!notification) {
       return res.status(404).json({ error: "Notification not found" });
@@ -10316,7 +10709,7 @@ router11.delete("/:id", requireAuth, async (req, res) => {
       where: { id }
     });
     const unreadCount = await prisma.notification.count({
-      where: { userId, isRead: false }
+      where: { companyId: req.tenantId, userId, isRead: false }
     });
     res.json({ success: true, unreadCount });
   } catch (error) {
@@ -10331,12 +10724,13 @@ init_prisma();
 import { Router as Router12 } from "express";
 init_authorizationService();
 var router12 = Router12();
+router12.use(requireTenantContext);
 router12.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId } = req.query;
-    let whereClause = {};
+    let whereClause = { project: { companyId: req.tenantId } };
     if (projectId && projectId !== "ALL") {
       const targetProjectId = String(projectId);
       if (!canViewProject(ctx, targetProjectId)) {
@@ -10345,6 +10739,7 @@ router12.get("/summary", requireAuth, async (req, res) => {
       whereClause.projectId = targetProjectId;
     } else if (!ctx.isExecutive) {
       whereClause = {
+        project: { companyId: req.tenantId },
         OR: [
           { approverId: user.id },
           { requestedBy: user.id },
@@ -10401,15 +10796,17 @@ router12.get("/", requireAuth, async (req, res) => {
       limit
     } = req.query;
     const ctx = await getUserHierarchyContext(user.id);
-    let whereClause = {};
+    const baseTenantFilter = { project: { companyId: req.tenantId } };
+    let whereClause = { ...baseTenantFilter };
     if (filter === "actionable") {
-      whereClause = { approverId: user.id, state: "Pending" };
+      whereClause = { ...baseTenantFilter, approverId: user.id, state: "Pending" };
     } else if (filter === "mine") {
-      whereClause = { requestedBy: user.id };
+      whereClause = { ...baseTenantFilter, requestedBy: user.id };
     } else if (ctx.isExecutive) {
-      whereClause = {};
+      whereClause = { ...baseTenantFilter };
     } else {
       whereClause = {
+        ...baseTenantFilter,
         OR: [
           { approverId: user.id },
           { requestedBy: user.id },
@@ -10419,7 +10816,18 @@ router12.get("/", requireAuth, async (req, res) => {
       };
     }
     if (projectId && projectId !== "ALL") {
-      whereClause.projectId = String(projectId);
+      const targetProjectId = String(projectId);
+      const targetProject = await prisma.project.findFirst({
+        where: { id: targetProjectId, companyId: req.tenantId },
+        select: { id: true }
+      });
+      if (!targetProject) {
+        return res.status(404).json({ error: "Project not found" });
+      }
+      if (!ctx.isExecutive && !canViewProject(ctx, targetProjectId)) {
+        return res.status(403).json({ error: "Forbidden: You do not have access to this project." });
+      }
+      whereClause.projectId = targetProjectId;
     }
     if (type && type !== "ALL") {
       whereClause.type = String(type);
@@ -10491,8 +10899,15 @@ router12.get("/project/:projectId", requireAuth, async (req, res) => {
     const { projectId } = req.params;
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
+      select: { id: true, ownerId: true }
+    });
+    if (!project) {
+      return res.status(404).json({ error: "Project not found" });
+    }
     if (!ctx.isExecutive) {
-      const isOwner = await prisma.project.findFirst({ where: { id: projectId, ownerId: user.id } });
+      const isOwner = project.ownerId === user.id ? project : null;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId, userId: user.id } }
       });
@@ -10501,7 +10916,7 @@ router12.get("/project/:projectId", requireAuth, async (req, res) => {
       }
     }
     const approvals = await prisma.approvalRequest.findMany({
-      where: { projectId },
+      where: { projectId, project: { companyId: req.tenantId } },
       orderBy: { requestedAt: "desc" },
       include: {
         project: { select: { id: true, name: true, ownerId: true } },
@@ -10532,8 +10947,8 @@ router12.post("/", requireAuth, async (req, res) => {
     if (!projectId || !type || !summary || !detail) {
       return res.status(400).json({ error: "projectId, type, summary, and detail are required" });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
       include: { owner: true }
     });
     if (!project) {
@@ -10556,7 +10971,11 @@ router12.post("/", requireAuth, async (req, res) => {
       }
     }
     const ceo = await prisma.user.findFirst({
-      where: { role: "CEO" }
+      where: {
+        companyId: req.tenantId,
+        deletedAt: null,
+        roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false }
+      }
     });
     const ceoId = ceo?.id || project.ownerId;
     const route = determineApprovalRoute({
@@ -10590,6 +11009,7 @@ router12.post("/", requireAuth, async (req, res) => {
       }
     });
     await createNotification({
+      companyId: req.tenantId,
       userId: route.designatedApproverId,
       projectId,
       title: `Approval Required: ${summary}`,
@@ -10612,8 +11032,8 @@ router12.post("/:id/decide", requireAuth, async (req, res) => {
     if (action !== "APPROVE" && action !== "SEND_BACK") {
       return res.status(400).json({ error: "action must be APPROVE or SEND_BACK" });
     }
-    const approval = await prisma.approvalRequest.findUnique({
-      where: { id },
+    const approval = await prisma.approvalRequest.findFirst({
+      where: { id, project: { companyId: req.tenantId } },
       include: {
         project: true,
         requester: true
@@ -10693,8 +11113,19 @@ router12.post("/:id/decide", requireAuth, async (req, res) => {
       }
     } else if (approval.type === "Timeline") {
       if (payloadData.milestoneId && payloadData.newForecastDate) {
+        const verifiedMilestone = await prisma.milestone.findFirst({
+          where: {
+            id: String(payloadData.milestoneId),
+            projectId: approval.projectId,
+            project: { companyId: req.tenantId }
+          },
+          select: { id: true }
+        });
+        if (!verifiedMilestone) {
+          return res.status(404).json({ error: "Target milestone not found in this project." });
+        }
         await prisma.milestone.update({
-          where: { id: payloadData.milestoneId },
+          where: { id: verifiedMilestone.id },
           data: { forecastDate: new Date(payloadData.newForecastDate) }
         });
         changeLogDetails += ` (Milestone updated to ${payloadData.newForecastDate})`;
@@ -10735,14 +11166,14 @@ router12.post("/:id/resubmit", requireAuth, async (req, res) => {
     const { id } = req.params;
     const user = req.user;
     const { summary, detail, impact, payload } = req.body;
-    const prevRequest = await prisma.approvalRequest.findUnique({
-      where: { id },
+    const prevRequest = await prisma.approvalRequest.findFirst({
+      where: { id, project: { companyId: req.tenantId } },
       include: { project: true }
     });
     if (!prevRequest) {
       return res.status(404).json({ error: "Original approval request not found" });
     }
-    if (prevRequest.requestedBy !== user.id && user.role !== "CEO") {
+    if (prevRequest.requestedBy !== user.id && !user.isExecutive) {
       return res.status(403).json({ error: "Only the original requester can revise and resubmit this request." });
     }
     if (prevRequest.state !== "Sent back") {
@@ -10770,6 +11201,7 @@ router12.post("/:id/resubmit", requireAuth, async (req, res) => {
       }
     });
     await createNotification({
+      companyId: req.tenantId,
       userId: prevRequest.approverId,
       projectId: prevRequest.projectId,
       title: `Revised Request (v${newVersion}): ${newApproval.summary}`,
@@ -10791,6 +11223,7 @@ init_prisma();
 import { Router as Router13 } from "express";
 init_authorizationService();
 var router13 = Router13();
+router13.use(requireTenantContext);
 function sanitizeBaselineForViewer(baseline, hideFinancials) {
   if (!hideFinancials) return baseline;
   try {
@@ -10814,6 +11247,13 @@ router13.get("/:id/baselines", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
+      select: { id: true }
+    });
+    if (!project) {
+      return res.status(404).json({ error: "Project not found" });
+    }
     const ctx = await getUserHierarchyContext(user.id);
     if (!canViewProject(ctx, projectId)) {
       return res.status(403).json({ error: "You do not have access to view baselines for this project." });
@@ -10835,8 +11275,8 @@ router13.post("/:id/baselines", requireAuth, async (req, res) => {
     const { id: projectId } = req.params;
     const user = req.user;
     const { name } = req.body;
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
       include: {
         phases: {
           include: {
@@ -10947,8 +11387,8 @@ router13.get("/:id/baselines/compare", requireAuth, async (req, res) => {
     if (!canViewProject(ctx, projectId)) {
       return res.status(403).json({ error: "You do not have access to view baseline comparison for this project." });
     }
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
       include: {
         phases: { include: { tasks: true } },
         milestones: true
@@ -11053,10 +11493,18 @@ init_prisma();
 import { Router as Router14 } from "express";
 init_authorizationService();
 var router14 = Router14();
+router14.use(requireTenantContext);
 router14.get("/:id/changelog", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
+      select: { id: true }
+    });
+    if (!project) {
+      return res.status(404).json({ error: "Project not found" });
+    }
     const ctx = await getUserHierarchyContext(user.id);
     if (!canViewProject(ctx, projectId)) {
       return res.status(403).json({ error: "You do not have access to view this project change log." });
@@ -11100,13 +11548,14 @@ init_prisma();
 import { Router as Router15 } from "express";
 init_authorizationService();
 var router15 = Router15();
+router15.use(requireTenantContext);
 router15.get("/:id/budget", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
       include: {
         phases: {
           orderBy: { order: "asc" }
@@ -11179,8 +11628,8 @@ router15.post("/:id/budget/spend", requireAuth, async (req, res) => {
     const user = req.user;
     const { amount, phaseId, description } = req.body;
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId },
       include: { owner: true, phases: true }
     });
     if (!project) {
@@ -11214,9 +11663,16 @@ router15.post("/:id/budget/spend", requireAuth, async (req, res) => {
       });
     }
     if (project.plannedBudget > 0 && newProjectSpend / project.plannedBudget >= 0.9) {
-      const ceo = await prisma.user.findFirst({ where: { role: "CEO" } });
+      const ceo = await prisma.user.findFirst({
+        where: {
+          companyId: req.tenantId,
+          deletedAt: null,
+          roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false }
+        }
+      });
       const alertMsg = `Project "${project.name}" spend (${formatCurrency(newProjectSpend)}) has reached ${Math.round(newProjectSpend / project.plannedBudget * 100)}% of planned budget (${formatCurrency(project.plannedBudget)}).`;
       await createNotification({
+        companyId: req.tenantId,
         userId: project.ownerId,
         projectId,
         title: "Budget Threshold Warning (90%)",
@@ -11263,6 +11719,7 @@ init_prisma();
 import { Router as Router16 } from "express";
 init_authorizationService();
 var router16 = Router16();
+router16.use(requireTenantContext);
 router16.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -11272,7 +11729,7 @@ router16.get("/summary", requireAuth, async (req, res) => {
         error: "Forbidden: Portfolio dashboard is restricted to executive leadership and management."
       });
     }
-    const where = {};
+    const where = { companyId: req.tenantId };
     if (!ctx.isExecutive) {
       where.id = { in: ctx.authorizedProjectIds };
     }
@@ -11383,7 +11840,7 @@ router16.get(["/", "/ceo"], requireAuth, async (req, res) => {
         error: "Forbidden: Portfolio dashboard is restricted to executive leadership and management."
       });
     }
-    const where = {};
+    const where = { companyId: req.tenantId };
     if (!ctx.isExecutive) {
       where.id = { in: ctx.authorizedProjectIds };
     }
@@ -11563,6 +12020,7 @@ import { Router as Router17 } from "express";
 import multer3 from "multer";
 init_authorizationService();
 var router17 = Router17();
+router17.use(requireTenantContext);
 var SERVERLESS_MAX_UPLOAD_BYTES2 = Number(process.env.MAX_UPLOAD_BYTES) || Math.floor(4.5 * 1024 * 1024);
 function safeErrorMessage(error, fallback) {
   return process.env.NODE_ENV === "production" ? fallback : error?.message || fallback;
@@ -11573,35 +12031,39 @@ var upload2 = multer3({
     fileSize: SERVERLESS_MAX_UPLOAD_BYTES2
   }
 });
-async function canAccessDocuments(userId, userRole, projectId) {
-  const ctx = await getUserHierarchyContext(userId);
-  if (ctx.isExecutive) return true;
-  if (canViewProject(ctx, projectId)) return true;
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
+async function canAccessDocuments(userId, companyId, projectId) {
+  const project = await prisma.project.findFirst({
+    where: { id: projectId, companyId },
     select: { ownerId: true }
   });
-  if (!project) return false;
-  if (project.ownerId === userId) return true;
+  if (!project) return { exists: false, allowed: false };
+  const ctx = await getUserHierarchyContext(userId);
+  if (ctx.isExecutive) return { exists: true, allowed: true };
+  if (canViewProject(ctx, projectId)) return { exists: true, allowed: true };
+  if (project.ownerId === userId) return { exists: true, allowed: true };
   const membership = await prisma.projectMembership.findUnique({
     where: { projectId_userId: { projectId, userId } }
   });
-  if (membership) return true;
+  if (membership) return { exists: true, allowed: true };
   const hasTask = await prisma.task.findFirst({
-    where: { assigneeId: userId, phase: { projectId } }
+    where: { companyId, assigneeId: userId, phase: { projectId } }
   });
-  return !!hasTask;
+  return { exists: true, allowed: !!hasTask };
 }
 router17.get("/projects/:id/documents", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
+    const companyId = req.tenantId;
     const { search, page, limit } = req.query;
-    const hasAccess = await canAccessDocuments(user.id, user.role, projectId);
-    if (!hasAccess) {
+    const access = await canAccessDocuments(user.id, companyId, projectId);
+    if (!access.exists) {
+      return res.status(404).json({ error: "Project not found" });
+    }
+    if (!access.allowed) {
       return res.status(403).json({ error: "You are not a member of this project and cannot access its documents." });
     }
-    const where = { projectId };
+    const where = { companyId, projectId };
     if (search && typeof search === "string" && search.trim()) {
       const term = search.trim();
       where.OR = [
@@ -11626,7 +12088,15 @@ router17.get("/projects/:id/documents", requireAuth, async (req, res) => {
       uploader: { select: { id: true, name: true, role: true } },
       versions: {
         orderBy: { version: "desc" },
-        include: {
+        select: {
+          id: true,
+          version: true,
+          fileName: true,
+          fileSize: true,
+          mimeType: true,
+          uploadedBy: true,
+          comment: true,
+          createdAt: true,
           uploader: { select: { id: true, name: true } }
         }
       }
@@ -11678,8 +12148,12 @@ router17.post(
       const user = req.user;
       const file = req.file;
       const { title, description, comment } = req.body;
-      const hasAccess = await canAccessDocuments(user.id, user.role, projectId);
-      if (!hasAccess) {
+      const companyId = req.tenantId;
+      const access = await canAccessDocuments(user.id, companyId, projectId);
+      if (!access.exists) {
+        return res.status(404).json({ error: "Project not found" });
+      }
+      if (!access.allowed) {
         return res.status(403).json({ error: "You are not a member of this project and cannot upload documents." });
       }
       if (!file) {
@@ -11693,7 +12167,7 @@ router17.post(
         return res.status(400).json({ error: validation.error });
       }
       const docTitle = title?.trim() || file.originalname;
-      const s3Key = `projects/${projectId}/documents/${Date.now()}_v1_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const s3Key = `tenants/${companyId}/documents/${projectId}/${Date.now()}_v1_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
       const s3Result = await uploadToS3({
         key: s3Key,
         body: file.buffer,
@@ -11701,6 +12175,7 @@ router17.post(
       });
       const document = await prisma.document.create({
         data: {
+          companyId,
           projectId,
           title: docTitle,
           description: description?.trim() || null,
@@ -11747,15 +12222,16 @@ router17.post(
       const user = req.user;
       const file = req.file;
       const { comment } = req.body;
-      const doc = await prisma.document.findUnique({
-        where: { id: documentId },
+      const companyId = req.tenantId;
+      const doc = await prisma.document.findFirst({
+        where: { id: documentId, companyId },
         include: { versions: { orderBy: { version: "desc" }, take: 1 } }
       });
       if (!doc) {
         return res.status(404).json({ error: "Document not found" });
       }
-      const hasAccess = await canAccessDocuments(user.id, user.role, doc.projectId);
-      if (!hasAccess) {
+      const access = await canAccessDocuments(user.id, companyId, doc.projectId);
+      if (!access.allowed) {
         return res.status(403).json({ error: "You are not a member of this project and cannot add new versions." });
       }
       if (!file) {
@@ -11769,7 +12245,7 @@ router17.post(
         return res.status(400).json({ error: validation.error });
       }
       const nextVersion = doc.currentVersion + 1;
-      const s3Key = `projects/${doc.projectId}/documents/${Date.now()}_v${nextVersion}_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const s3Key = `tenants/${companyId}/documents/${doc.projectId}/${Date.now()}_v${nextVersion}_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
       const s3Result = await uploadToS3({
         key: s3Key,
         body: file.buffer,
@@ -11807,8 +12283,9 @@ router17.get("/documents/:id/download", requireAuth, async (req, res) => {
     const { id: documentId } = req.params;
     const versionParam = req.query.version;
     const user = req.user;
-    const doc = await prisma.document.findUnique({
-      where: { id: documentId },
+    const companyId = req.tenantId;
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, companyId },
       include: {
         versions: true
       }
@@ -11816,8 +12293,8 @@ router17.get("/documents/:id/download", requireAuth, async (req, res) => {
     if (!doc) {
       return res.status(404).json({ error: "Document not found" });
     }
-    const hasAccess = await canAccessDocuments(user.id, user.role, doc.projectId);
-    if (!hasAccess) {
+    const access = await canAccessDocuments(user.id, companyId, doc.projectId);
+    if (!access.allowed) {
       return res.status(403).json({ error: "Unauthorized to download this document." });
     }
     const versionNum = versionParam ? Number(versionParam) : doc.currentVersion;
@@ -11840,6 +12317,7 @@ router17.get("/documents/:id/download", requireAuth, async (req, res) => {
     const allowInline = req.query.inline === "true" && SAFE_INLINE_MIMES.has(safeContentType);
     const disposition = allowInline ? "inline" : "attachment";
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Content-Type", safeContentType);
     res.setHeader(
       "Content-Disposition",
@@ -11855,8 +12333,8 @@ router17.delete("/documents/:id", requireAuth, async (req, res) => {
   try {
     const { id: documentId } = req.params;
     const user = req.user;
-    const doc = await prisma.document.findUnique({
-      where: { id: documentId },
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, companyId: req.tenantId },
       include: {
         versions: true,
         project: { select: { id: true, ownerId: true } }
@@ -11901,8 +12379,8 @@ router17.delete("/documents/:id/versions/:version", requireAuth, async (req, res
     if (isNaN(versionNum)) {
       return res.status(400).json({ error: "Invalid version number" });
     }
-    const doc = await prisma.document.findUnique({
-      where: { id: documentId },
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, companyId: req.tenantId },
       include: {
         versions: { orderBy: { version: "desc" } },
         project: { select: { id: true, ownerId: true } }
@@ -11968,6 +12446,7 @@ import { Router as Router18 } from "express";
 import { z as z2 } from "zod";
 init_authorizationService();
 var router18 = Router18();
+router18.use(requireTenantContext);
 var CompanyCalendarEventCreateSchema = z2.object({
   title: z2.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters"),
   description: z2.string().trim().nullable().optional(),
@@ -11997,12 +12476,14 @@ var COMPANY_EVENT_COLORS = {
   COMPANY_EVENT: "#2563EB",
   NON_WORKING: "#D97706"
 };
-async function getCalendarEvents(user, startDate, endDate) {
+async function getCalendarEvents(user, companyId, startDate, endDate) {
   const events = [];
+  const companyFilter = { companyId };
   const [tasks, reminders, companyEvents] = await Promise.all([
     // 1. Personal Tasks (strictly assigned to authenticated user)
     prisma.task.findMany({
       where: {
+        ...companyFilter,
         assigneeId: user.id,
         OR: [
           { plannedStart: { lte: endDate }, plannedEnd: { gte: startDate } }
@@ -12024,6 +12505,7 @@ async function getCalendarEvents(user, startDate, endDate) {
     // 2. Personal Reminders (strictly owned by authenticated user)
     prisma.reminder.findMany({
       where: {
+        ...companyFilter,
         userId: user.id,
         isCompleted: false,
         OR: [
@@ -12032,9 +12514,10 @@ async function getCalendarEvents(user, startDate, endDate) {
         ]
       }
     }),
-    // 3. Organization Holidays / Company Events (visible to all authenticated users)
+    // 3. Organization Holidays / Company Events (visible to all authenticated users in company)
     prisma.companyCalendarEvent.findMany({
       where: {
+        ...companyFilter,
         startDate: { lte: endDate },
         OR: [
           { endDate: { gte: startDate } },
@@ -12122,7 +12605,7 @@ router18.get("/", async (req, res) => {
       endDate.setDate(0);
       endDate.setHours(23, 59, 59, 999);
     }
-    const events = await getCalendarEvents(user, startDate, endDate);
+    const events = await getCalendarEvents(user, req.tenantId, startDate, endDate);
     res.json(events);
   } catch (error) {
     console.error("Calendar API error:", error);
@@ -12159,6 +12642,7 @@ router18.get("/today", async (req, res) => {
     const latestEnd = new Date(Math.max(dayEndUtc.getTime(), dayEndLocal.getTime()));
     const tasks = await prisma.task.findMany({
       where: {
+        companyId: req.tenantId,
         assigneeId: user.id,
         phase: {
           projectId: { in: visibleProjectIds }
@@ -12219,6 +12703,7 @@ router18.get("/reminders/due", requireAuth, async (req, res) => {
     const thirtyMinsAgo = new Date(now.getTime() - 30 * 60 * 1e3);
     const dueReminders = await prisma.reminder.findMany({
       where: {
+        companyId: req.tenantId,
         userId: req.user.id,
         dismissedAt: null,
         remindAt: {
@@ -12254,6 +12739,7 @@ router18.post("/reminders", async (req, res) => {
     }
     const reminder = await prisma.reminder.create({
       data: {
+        companyId: req.tenantId,
         userId: user.id,
         title,
         description,
@@ -12276,7 +12762,7 @@ router18.put("/reminders/:id", async (req, res) => {
     const { id } = req.params;
     const { title, description, reminderDate, remindAt, isCompleted } = req.body;
     const existingReminder = await prisma.reminder.findFirst({
-      where: { id, userId: user.id }
+      where: { id, companyId: req.tenantId, userId: user.id }
     });
     if (!existingReminder) {
       return res.status(404).json({ error: "Reminder not found" });
@@ -12314,7 +12800,9 @@ router18.put("/reminders/:id", async (req, res) => {
 router18.patch("/reminders/:id/dismiss", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
-    const existing = await prisma.reminder.findUnique({ where: { id } });
+    const existing = await prisma.reminder.findFirst({
+      where: { id, companyId: req.tenantId }
+    });
     if (!existing) {
       return res.status(404).json({ error: "Reminder not found" });
     }
@@ -12344,7 +12832,7 @@ router18.delete("/reminders/:id", async (req, res) => {
     }
     const { id } = req.params;
     const existingReminder = await prisma.reminder.findFirst({
-      where: { id, userId: user.id }
+      where: { id, companyId: req.tenantId, userId: user.id }
     });
     if (!existingReminder) {
       return res.status(404).json({ error: "Reminder not found" });
@@ -12382,6 +12870,7 @@ router18.post("/company-events", requireAuth, async (req, res) => {
     }
     const created = await prisma.companyCalendarEvent.create({
       data: {
+        companyId: req.tenantId,
         title,
         description: description || null,
         startDate: startDt,
@@ -12405,8 +12894,8 @@ router18.put("/company-events/:id", requireAuth, async (req, res) => {
         error: "Forbidden: Only executive leadership / HR can manage organization calendar events"
       });
     }
-    const existing = await prisma.companyCalendarEvent.findUnique({
-      where: { id: req.params.id }
+    const existing = await prisma.companyCalendarEvent.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!existing) {
       return res.status(404).json({ error: "Company calendar event not found" });
@@ -12449,8 +12938,8 @@ router18.delete("/company-events/:id", requireAuth, async (req, res) => {
         error: "Forbidden: Only executive leadership / HR can manage organization calendar events"
       });
     }
-    const existing = await prisma.companyCalendarEvent.findUnique({
-      where: { id: req.params.id }
+    const existing = await prisma.companyCalendarEvent.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId }
     });
     if (!existing) {
       return res.status(404).json({ error: "Company calendar event not found" });
@@ -12620,22 +13109,27 @@ async function parseAndValidateBulkUsers(buffer, actor, fileExt) {
   const candidateManagerEmails = Array.from(
     new Set(parsedRows.map((r) => r.normalizedManagerEmail).filter((e) => e && isValidEmail(e)))
   );
+  const companyId = actor?.companyId;
+  if (!companyId) {
+    throw new BulkImportError(403, "Tenant company context is required for bulk import.");
+  }
   const [existingUsers, activeRoles, managerUsers] = await Promise.all([
     candidateEmails.length > 0 || candidatePhones.length > 0 ? prisma.user.findMany({
       where: {
         OR: [
           ...candidateEmails.length > 0 ? [{ email: { in: candidateEmails } }] : [],
-          ...candidatePhones.length > 0 ? [{ phone: { in: candidatePhones } }] : []
+          ...candidatePhones.length > 0 ? [{ companyId, phone: { in: candidatePhones } }] : []
         ]
       },
       select: { id: true, email: true, phone: true, deletedAt: true }
     }) : Promise.resolve([]),
     prisma.role.findMany({
-      where: { isActive: true },
+      where: { companyId, isSuperAdmin: false, isActive: true },
       orderBy: { rank: "asc" }
     }),
     candidateManagerEmails.length > 0 ? prisma.user.findMany({
       where: {
+        companyId,
         email: { in: candidateManagerEmails },
         deletedAt: null
       },
@@ -12750,6 +13244,28 @@ async function parseAndValidateBulkUsers(buffer, actor, fileExt) {
 
 // server/routes/users.ts
 var router19 = Router19();
+router19.use(requireTenantContext);
+var SeatLimitError = class extends Error {
+  status;
+  constructor(message) {
+    super(message);
+    this.status = 403;
+  }
+};
+async function assertCompanySeatCapacity(tx, companyId, slotsNeeded) {
+  const locked = await tx.$queryRaw`
+    SELECT id, "maxUsers" FROM "Company" WHERE id = ${companyId} FOR UPDATE
+  `;
+  const companyRow = locked?.[0];
+  const activeCount = await tx.user.count({
+    where: { companyId, deletedAt: null }
+  });
+  const maxUsers = companyRow?.maxUsers ?? null;
+  if (maxUsers !== null && maxUsers !== void 0 && activeCount + slotsNeeded > maxUsers) {
+    throw new SeatLimitError(`Seat limit reached (${maxUsers} users max for this company).`);
+  }
+  return { maxUsers, activeCount };
+}
 function sanitizeSpreadsheetCell(val) {
   const str = String(val ?? "");
   if (/^[=+\-@\t\r]/.test(str)) {
@@ -12780,14 +13296,15 @@ router19.get("/summary", requireAuth, async (req, res) => {
     if (!ctx.isExecutive && ctx.roleRank > 2) {
       return res.status(403).json({ error: "Forbidden: Insufficient privileges to view user summary metrics." });
     }
+    const companyId = req.tenantId;
     const [totalUsers, activeUsers, pendingUsers, deletedUsers, departmentGroups] = await Promise.all([
-      prisma.user.count({ where: { deletedAt: null } }),
-      prisma.user.count({ where: { isSignupCompleted: true, deletedAt: null } }),
-      prisma.user.count({ where: { isSignupCompleted: false, deletedAt: null } }),
-      prisma.user.count({ where: { deletedAt: { not: null } } }),
+      prisma.user.count({ where: { companyId, deletedAt: null } }),
+      prisma.user.count({ where: { companyId, isSignupCompleted: true, deletedAt: null } }),
+      prisma.user.count({ where: { companyId, isSignupCompleted: false, deletedAt: null } }),
+      prisma.user.count({ where: { companyId, deletedAt: { not: null } } }),
       prisma.user.groupBy({
         by: ["department"],
-        where: { deletedAt: null },
+        where: { companyId, deletedAt: null },
         _count: { id: true }
       })
     ]);
@@ -12821,6 +13338,7 @@ router19.get("/", requireAuth, async (req, res) => {
       sortOrder = "asc"
     } = req.query;
     const where = {
+      companyId: req.tenantId,
       id: { in: visibleIds },
       isSignupCompleted: true,
       deletedAt: null
@@ -12939,12 +13457,13 @@ router19.get("/management", requireAuth, requirePermission("add_user"), async (r
         bypassPermissions: false
       }
     };
+    const companyId = req.tenantId;
     const hierarchyWhere = {
-      AND: [hierarchyFilter]
+      AND: [{ companyId }, hierarchyFilter]
     };
     const isDeletedView = status === "deleted";
     const where = {
-      AND: [hierarchyFilter, isDeletedView ? { deletedAt: { not: null } } : { deletedAt: null }]
+      AND: [{ companyId }, hierarchyFilter, isDeletedView ? { deletedAt: { not: null } } : { deletedAt: null }]
     };
     if (status === "pending") {
       where.AND.push({ isSignupCompleted: false });
@@ -13070,13 +13589,14 @@ router19.post("/pre-register", requireAuth, requirePermission("add_user"), async
     if (!phone || typeof phone !== "string" || !isValidPhone(phone)) {
       return res.status(400).json({ error: "A valid phone number is required (7\u201315 digits)." });
     }
+    const companyId = req.tenantId;
     const cleanEmail = normalizeEmail(email);
     const cleanPhone = phone.replace(/\D/g, "");
     const existingEmail = await prisma.user.findUnique({
       where: { email: cleanEmail }
     });
     if (existingEmail) {
-      if (existingEmail.deletedAt !== null && existingEmail.deletedAt !== void 0) {
+      if (existingEmail.companyId === companyId && existingEmail.deletedAt !== null) {
         return res.status(409).json({
           error: "A deleted user with this email/phone already exists. Restore the account from the Deleted Users tab instead."
         });
@@ -13084,10 +13604,10 @@ router19.post("/pre-register", requireAuth, requirePermission("add_user"), async
       return res.status(400).json({ error: "An account with this email address already exists." });
     }
     const existingPhone = await prisma.user.findUnique({
-      where: { phone: cleanPhone }
+      where: { companyId_phone: { companyId, phone: cleanPhone } }
     });
     if (existingPhone) {
-      if (existingPhone.deletedAt !== null && existingPhone.deletedAt !== void 0) {
+      if (existingPhone.deletedAt !== null) {
         return res.status(409).json({
           error: "A deleted user with this email/phone already exists. Restore the account from the Deleted Users tab instead."
         });
@@ -13096,9 +13616,13 @@ router19.post("/pre-register", requireAuth, requirePermission("add_user"), async
     }
     let targetRole = null;
     if (roleId) {
-      targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
+      targetRole = await prisma.role.findFirst({
+        where: { id: String(roleId), companyId, isSuperAdmin: false }
+      });
     } else if (role) {
-      targetRole = await prisma.role.findFirst({ where: { name: String(role) } });
+      targetRole = await prisma.role.findFirst({
+        where: { name: String(role), companyId, isSuperAdmin: false }
+      });
     }
     if (!targetRole || !targetRole.isActive) {
       return res.status(400).json({ error: "Selected role is invalid or inactive." });
@@ -13110,39 +13634,52 @@ router19.post("/pre-register", requireAuth, requirePermission("add_user"), async
     const assignedRoleId = targetRole.id;
     let assignedManagerId = null;
     if (managerId) {
-      const managerUser = await prisma.user.findUnique({
-        where: { id: String(managerId) },
+      const managerUser = await prisma.user.findFirst({
+        where: { id: String(managerId), companyId, deletedAt: null },
         include: { roleDefinition: true }
       });
-      if (managerUser) {
-        const mgrRank = managerUser.roleDefinition?.rank ?? (managerUser.role === "CEO" || managerUser.role === "HR" ? 1 : managerUser.role === "CTO" ? 2 : 3);
-        if (mgrRank >= targetRole.rank) {
-          return res.status(400).json({
-            error: "Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned."
-          });
-        }
-        assignedManagerId = managerUser.id;
+      if (!managerUser) {
+        return res.status(400).json({ error: "Selected reporting manager does not belong to this company." });
       }
+      const mgrRank = managerUser.roleDefinition?.rank ?? 3;
+      if (mgrRank >= targetRole.rank) {
+        return res.status(400).json({
+          error: "Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned."
+        });
+      }
+      assignedManagerId = managerUser.id;
     }
-    const preRegistered = await prisma.user.create({
-      data: {
-        name: name.trim(),
-        email: cleanEmail,
-        phone: cleanPhone,
-        role: assignedRoleName,
-        roleId: assignedRoleId,
-        managerId: assignedManagerId,
-        department: department ? String(department).trim() : "Operations",
-        avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name.trim())}`,
-        isSignupCompleted: false
-      },
-      include: {
-        roleDefinition: true,
-        manager: { select: { id: true, name: true, role: true } }
+    let preRegistered;
+    try {
+      preRegistered = await prisma.$transaction(async (tx) => {
+        await assertCompanySeatCapacity(tx, companyId, 1);
+        return tx.user.create({
+          data: {
+            companyId,
+            name: name.trim(),
+            email: cleanEmail,
+            phone: cleanPhone,
+            role: assignedRoleName,
+            roleId: assignedRoleId,
+            managerId: assignedManagerId,
+            department: department ? String(department).trim() : "Operations",
+            avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name.trim())}`,
+            isSignupCompleted: false
+          },
+          include: {
+            roleDefinition: true,
+            manager: { select: { id: true, name: true, role: true } }
+          }
+        });
+      });
+    } catch (txErr) {
+      if (txErr instanceof SeatLimitError) {
+        return res.status(txErr.status).json({ error: txErr.message });
       }
-    });
+      throw txErr;
+    }
     if (targetRole.autoAddToProjects === true) {
-      await addUserToAllExistingProjects(preRegistered.id);
+      await addUserToAllExistingProjects(preRegistered.id, companyId);
     }
     try {
       const portalUrl = resolvePortalUrl(req, clientPortalUrl);
@@ -13182,7 +13719,7 @@ router19.post("/pre-register", requireAuth, requirePermission("add_user"), async
 router19.get("/bulk-template", requireAuth, requirePermission("add_user"), async (req, res) => {
   try {
     const activeRoles = await prisma.role.findMany({
-      where: { isActive: true },
+      where: { companyId: req.tenantId, isSuperAdmin: false, isActive: true },
       orderBy: { rank: "asc" }
     });
     const assignableRoles = activeRoles.filter(
@@ -13260,6 +13797,15 @@ router19.post("/bulk-pre-register", requireAuth, inviteBulkLimiter, requirePermi
     }
     const createdUsers = [];
     const results = [];
+    const companyId = req.tenantId;
+    const { maxUsers, remainingSeats: initialRemaining } = await prisma.$transaction(async (tx) => {
+      const { maxUsers: cap, activeCount } = await assertCompanySeatCapacity(tx, companyId, 0);
+      return {
+        maxUsers: cap,
+        remainingSeats: cap !== null && cap !== void 0 ? Math.max(0, cap - activeCount) : Infinity
+      };
+    });
+    let remainingSeats = initialRemaining;
     for (const row of parsed.rows) {
       if (row.status === "invalid" || !row.resolved) {
         results.push({
@@ -13275,22 +13821,41 @@ router19.post("/bulk-pre-register", requireAuth, inviteBulkLimiter, requirePermi
         });
         continue;
       }
-      try {
-        const created = await prisma.user.create({
-          data: {
-            name: row.name,
-            email: row.email,
-            phone: row.phone,
-            role: row.resolved.roleName,
-            roleId: row.resolved.roleId,
-            managerId: row.resolved.managerId,
-            department: row.department,
-            avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(row.name)}`,
-            isSignupCompleted: false
-          }
+      if (remainingSeats <= 0) {
+        results.push({
+          rowNumber: row.rowNumber,
+          name: row.name,
+          email: row.email,
+          phone: row.phone,
+          role: row.role,
+          department: row.department,
+          managerEmail: row.managerEmail,
+          status: "failed",
+          errors: [`Company seat limit (${maxUsers}) reached`]
         });
+        continue;
+      }
+      try {
+        const created = await prisma.$transaction(async (tx) => {
+          await assertCompanySeatCapacity(tx, companyId, 1);
+          return tx.user.create({
+            data: {
+              companyId,
+              name: row.name,
+              email: row.email,
+              phone: row.phone,
+              role: row.resolved.roleName,
+              roleId: row.resolved.roleId,
+              managerId: row.resolved.managerId,
+              department: row.department,
+              avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(row.name)}`,
+              isSignupCompleted: false
+            }
+          });
+        });
+        remainingSeats--;
         if (row.resolved.autoAddToProjects) {
-          await addUserToAllExistingProjects(created.id);
+          await addUserToAllExistingProjects(created.id, companyId);
         }
         createdUsers.push({
           id: created.id,
@@ -13383,8 +13948,8 @@ router19.post("/bulk-pre-register", requireAuth, inviteBulkLimiter, requirePermi
 });
 router19.post("/:id/resend-invite", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
   try {
-    const targetUser = await prisma.user.findUnique({
-      where: { id: req.params.id },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
@@ -13396,7 +13961,7 @@ router19.post("/:id/resend-invite", requireAuth, inviteBulkLimiter, requirePermi
     if (targetUser.isSignupCompleted) {
       return res.status(400).json({ error: "User has already completed signup." });
     }
-    const targetRoleRank = targetUser.roleDefinition?.rank ?? (targetUser.role === "CEO" || targetUser.role === "HR" ? 1 : targetUser.role === "CTO" ? 2 : targetUser.role === "Employee" ? 3 : 4);
+    const targetRoleRank = targetUser.roleDefinition?.rank ?? 3;
     if (!canManageTargetRank(req.user, targetRoleRank)) {
       return res.status(403).json({ error: "Cannot resend invite for a user at or above your hierarchy level" });
     }
@@ -13424,8 +13989,8 @@ router19.post("/:id/resend-invite", requireAuth, inviteBulkLimiter, requirePermi
 });
 router19.post("/:id/reset-otp-limit", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
   try {
-    const targetUser = await prisma.user.findUnique({
-      where: { id: req.params.id },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
@@ -13459,8 +14024,8 @@ router19.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, r
   try {
     const targetUserId = req.params.id;
     const { managerId } = req.body;
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
@@ -13469,7 +14034,7 @@ router19.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, r
     if (targetUser.deletedAt !== null && targetUser.deletedAt !== void 0) {
       return res.status(400).json({ error: "Cannot modify reporting manager for a deleted user." });
     }
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === "Intern" ? 4 : targetUser.role === "Employee" ? 3 : 2);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
     if (!canManageTargetRank(req.user, targetRank) || !isUnrestrictedUser(req.user) && (targetBypass || targetUser.roleDefinition?.isExecutive)) {
       return res.status(403).json({
@@ -13490,17 +14055,17 @@ router19.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, r
     if (managerId === targetUserId) {
       return res.status(400).json({ error: "A user cannot report to themselves." });
     }
-    const managerUser = await prisma.user.findUnique({
-      where: { id: String(managerId) },
+    const managerUser = await prisma.user.findFirst({
+      where: { id: String(managerId), companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!managerUser) {
-      return res.status(404).json({ error: "Designated manager does not exist." });
+      return res.status(404).json({ error: "Designated manager does not exist in this company." });
     }
     if (managerUser.deletedAt !== null && managerUser.deletedAt !== void 0) {
       return res.status(400).json({ error: "Cannot assign a deleted user as reporting manager." });
     }
-    const mgrRank = managerUser.roleDefinition?.rank ?? (managerUser.role === "Intern" ? 4 : managerUser.role === "Employee" ? 3 : 2);
+    const mgrRank = managerUser.roleDefinition?.rank ?? 3;
     if (mgrRank >= targetRank) {
       return res.status(400).json({
         error: "Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned."
@@ -13515,7 +14080,10 @@ router19.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, r
         });
       }
       visited.add(currentCheckId);
-      const nextMgr = await prisma.user.findUnique({ where: { id: currentCheckId }, select: { managerId: true } });
+      const nextMgr = await prisma.user.findFirst({
+        where: { id: currentCheckId, companyId: req.tenantId },
+        select: { managerId: true }
+      });
       currentCheckId = nextMgr?.managerId || null;
       if (currentCheckId && visited.has(currentCheckId)) break;
     }
@@ -13537,8 +14105,8 @@ router19.patch("/:id/role", requireAuth, requireCanManageUsers, async (req, res)
   try {
     const targetUserId = req.params.id;
     const { roleId, role } = req.body;
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
@@ -13550,16 +14118,20 @@ router19.patch("/:id/role", requireAuth, requireCanManageUsers, async (req, res)
     if (targetUser.deletedAt !== null && targetUser.deletedAt !== void 0) {
       return res.status(400).json({ error: "Cannot change role for a deleted user." });
     }
-    const targetCurrentRank = targetUser.roleDefinition?.rank ?? (targetUser.role === "Intern" ? 4 : targetUser.role === "Employee" ? 3 : 2);
+    const targetCurrentRank = targetUser.roleDefinition?.rank ?? 3;
     const callerUnrestricted = isUnrestrictedUser(req.user);
     if (!canManageTargetRank(req.user, targetCurrentRank) || !callerUnrestricted && (targetUser.roleDefinition?.bypassPermissions || targetUser.roleDefinition?.isExecutive)) {
       return res.status(403).json({ error: "Forbidden: Insufficient hierarchy privileges to modify this user\u2019s role." });
     }
     let targetRole = null;
     if (roleId) {
-      targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
+      targetRole = await prisma.role.findFirst({
+        where: { id: String(roleId), companyId: req.tenantId, isSuperAdmin: false }
+      });
     } else if (role) {
-      targetRole = await prisma.role.findFirst({ where: { name: String(role) } });
+      targetRole = await prisma.role.findFirst({
+        where: { name: String(role), companyId: req.tenantId, isSuperAdmin: false }
+      });
     }
     if (!targetRole) {
       return res.status(400).json({ error: "Valid role definition is required." });
@@ -13584,7 +14156,7 @@ router19.patch("/:id/role", requireAuth, requireCanManageUsers, async (req, res)
     invalidateAuthUserCache(updated.id);
     clearUserHierarchyCache(updated.id);
     if (targetRole.autoAddToProjects === true) {
-      await addUserToAllExistingProjects(updated.id);
+      await addUserToAllExistingProjects(updated.id, req.tenantId);
     }
     res.json({ message: `Role updated to "${targetRole.name}".`, user: sanitizeUser(updated) });
   } catch (error) {
@@ -13598,8 +14170,8 @@ router19.get("/profile", requireAuth, async (req, res) => {
     if (!userId) {
       return res.status(401).json({ error: "Unauthorized: Authentication required." });
     }
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
+    const user = await prisma.user.findFirst({
+      where: { id: userId, companyId: req.tenantId },
       select: {
         id: true,
         name: true,
@@ -13636,8 +14208,8 @@ var handleProfileUpdate = async (req, res) => {
     if (!userId) {
       return res.status(401).json({ error: "Unauthorized: Authentication required." });
     }
-    const currentUser = await prisma.user.findUnique({
-      where: { id: userId },
+    const currentUser = await prisma.user.findFirst({
+      where: { id: userId, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!currentUser) {
@@ -13691,6 +14263,7 @@ var handleProfileUpdate = async (req, res) => {
         if (cleanPhone !== currentPhone) {
           const existingPhone = await prisma.user.findFirst({
             where: {
+              companyId: req.tenantId,
               phone: cleanPhone,
               NOT: { id: userId }
             }
@@ -13726,7 +14299,7 @@ var handleProfileUpdate = async (req, res) => {
         return res.status(400).json({ error: "Department must be a valid text string." });
       }
       const trimmedDept = department.trim();
-      const isExecutive = currentUser.roleDefinition?.isExecutive ?? currentUser.role === "CEO";
+      const isExecutive = Boolean(currentUser.roleDefinition?.isExecutive);
       if (isExecutive) {
         if (trimmedDept.length < 2 || trimmedDept.length > 100) {
           return res.status(400).json({ error: "Department must be between 2 and 100 characters in length." });
@@ -13795,6 +14368,7 @@ var handleProfileUpdate = async (req, res) => {
         }
       }
     });
+    invalidateAuthUserCache(userId);
     res.json({
       message: "Profile updated successfully.",
       user: updatedUser
@@ -13809,8 +14383,8 @@ router19.put("/profile", requireAuth, handleProfileUpdate);
 router19.get("/:id", requireAuth, requirePermission("add_user"), async (req, res) => {
   try {
     const targetUserId = req.params.id;
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       include: {
         roleDefinition: true,
         manager: {
@@ -13861,8 +14435,8 @@ router19.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
     if (targetUserId === req.user.id) {
       return res.status(400).json({ error: "You cannot delete your own account." });
     }
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
@@ -13871,7 +14445,7 @@ router19.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
     if (targetUser.deletedAt !== null) {
       return res.status(400).json({ error: "User is already deleted." });
     }
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === "Intern" ? 4 : targetUser.role === "Employee" ? 3 : 2);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
     if (!canManageTargetRank(req.user, targetRank) || !isUnrestrictedUser(req.user) && targetBypass) {
       return res.status(403).json({ error: "Forbidden: Insufficient hierarchy privileges to delete this user." });
@@ -13899,8 +14473,8 @@ router19.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
 router19.patch("/:id/restore", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const targetUserId = req.params.id;
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId },
       include: { roleDefinition: true }
     });
     if (!targetUser) {
@@ -13909,22 +14483,33 @@ router19.patch("/:id/restore", requireAuth, requireCanManageUsers, async (req, r
     if (targetUser.deletedAt === null) {
       return res.status(400).json({ error: "User is not deleted." });
     }
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === "Intern" ? 4 : targetUser.role === "Employee" ? 3 : 2);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
     if (!canManageTargetRank(req.user, targetRank) || !isUnrestrictedUser(req.user) && targetBypass) {
       return res.status(403).json({ error: "Forbidden: Insufficient hierarchy privileges to restore this user." });
     }
-    const updatedUser = await prisma.user.update({
-      where: { id: targetUser.id },
-      data: {
-        deletedAt: null,
-        deletedById: null
-      },
-      include: {
-        roleDefinition: true,
-        manager: { select: { id: true, name: true, role: true } }
+    let updatedUser;
+    try {
+      updatedUser = await prisma.$transaction(async (tx) => {
+        await assertCompanySeatCapacity(tx, req.tenantId, 1);
+        return tx.user.update({
+          where: { id: targetUser.id },
+          data: {
+            deletedAt: null,
+            deletedById: null
+          },
+          include: {
+            roleDefinition: true,
+            manager: { select: { id: true, name: true, role: true } }
+          }
+        });
+      });
+    } catch (txErr) {
+      if (txErr instanceof SeatLimitError) {
+        return res.status(txErr.status).json({ error: txErr.message });
       }
-    });
+      throw txErr;
+    }
     invalidateAuthUserCache(targetUser.id);
     clearUserHierarchyCache(targetUser.id);
     res.json({
@@ -13943,9 +14528,11 @@ init_prisma();
 import { Router as Router20 } from "express";
 init_authorizationService();
 var router20 = Router20();
+router20.use(requireTenantContext);
 router20.get("/", requireAuth, async (req, res) => {
   try {
     const roles = await prisma.role.findMany({
+      where: { companyId: req.tenantId, isSuperAdmin: false },
       orderBy: [{ rank: "asc" }, { name: "asc" }],
       include: {
         _count: {
@@ -13972,15 +14559,16 @@ router20.get("/", requireAuth, async (req, res) => {
 router20.get("/hierarchy", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    if (!isUnrestrictedUser(user) && user.role !== "CEO") {
-      return res.status(403).json({ error: "Forbidden: Access to organizational hierarchy is restricted to CEO." });
+    if (!isUnrestrictedUser(user) && !user.isExecutive) {
+      return res.status(403).json({ error: "Forbidden: Access to organizational hierarchy is restricted to executives." });
     }
     const ctx = await getUserHierarchyContext(user.id);
     const roles = await prisma.role.findMany({
+      where: { companyId: req.tenantId, isSuperAdmin: false },
       orderBy: { rank: "asc" }
     });
     const users = await prisma.user.findMany({
-      where: { isSignupCompleted: true },
+      where: { companyId: req.tenantId, isSignupCompleted: true, deletedAt: null },
       select: {
         id: true,
         name: true,
@@ -14032,15 +14620,23 @@ router20.post("/", requireAuth, requireCanManageUsers, async (req, res) => {
     }
     const cleanName = name.trim();
     const existing = await prisma.role.findUnique({
-      where: { name: cleanName }
+      where: {
+        companyId_name: {
+          companyId: req.tenantId,
+          name: cleanName
+        }
+      }
     });
     if (existing) {
-      return res.status(400).json({ error: `A role with name "${cleanName}" already exists.` });
+      return res.status(409).json({ error: `A role with name "${cleanName}" already exists.` });
     }
     const newRole = await prisma.role.create({
       data: {
+        companyId: req.tenantId,
         name: cleanName,
         rank: parsedRank,
+        isSuperAdmin: false,
+        isSystemRole: false,
         isExecutive: Boolean(isExecutive),
         canManageUsers: Boolean(canManageUsers),
         bypassPermissions: Boolean(bypassPermissions),
@@ -14057,8 +14653,8 @@ router20.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, rank, isExecutive, canManageUsers, bypassPermissions, isActive } = req.body;
-    const existing = await prisma.role.findUnique({
-      where: { id }
+    const existing = await prisma.role.findFirst({
+      where: { id, companyId: req.tenantId, isSuperAdmin: false }
     });
     if (!existing) {
       return res.status(404).json({ error: "Role not found" });
@@ -14077,9 +14673,11 @@ router20.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
         return res.status(400).json({ error: "Role name must be at least 2 characters." });
       }
       if (cleanName !== existing.name) {
-        const nameConflict = await prisma.role.findUnique({ where: { name: cleanName } });
+        const nameConflict = await prisma.role.findUnique({
+          where: { companyId_name: { companyId: req.tenantId, name: cleanName } }
+        });
         if (nameConflict) {
-          return res.status(400).json({ error: `A role with name "${cleanName}" already exists.` });
+          return res.status(409).json({ error: `A role with name "${cleanName}" already exists.` });
         }
         updateData.name = cleanName;
       }
@@ -14109,10 +14707,11 @@ router20.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
     });
     if (updateData.name && updateData.name !== existing.name) {
       await prisma.user.updateMany({
-        where: { roleId: id },
+        where: { roleId: id, companyId: req.tenantId },
         data: { role: updateData.name }
       });
     }
+    invalidateAuthCacheForCompany(req.tenantId);
     res.json(updated);
   } catch (error) {
     console.error("Failed to update role:", error);
@@ -14122,12 +14721,19 @@ router20.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
 router20.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const { id } = req.params;
-    const role = await prisma.role.findUnique({
-      where: { id },
-      include: { _count: { select: { users: true } } }
+    const role = await prisma.role.findFirst({
+      where: { id, companyId: req.tenantId, isSuperAdmin: false },
+      include: {
+        _count: {
+          select: { users: { where: { deletedAt: null } } }
+        }
+      }
     });
     if (!role) {
       return res.status(404).json({ error: "Role not found" });
+    }
+    if (role.isSystemRole) {
+      return res.status(400).json({ error: "Cannot delete a system role." });
     }
     if (!isUnrestrictedUser(req.user) && (role.bypassPermissions || role.isExecutive)) {
       return res.status(403).json({ error: "Forbidden: Cannot delete an executive or unrestricted role." });
@@ -14136,16 +14742,12 @@ router20.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
       return res.status(403).json({ error: "Forbidden: Cannot delete a role at or above your hierarchy rank." });
     }
     if (role._count.users > 0) {
-      const deactivated = await prisma.role.update({
-        where: { id },
-        data: { isActive: false }
-      });
-      return res.json({
-        message: `Role "${role.name}" has ${role._count.users} assigned user(s) and has been deactivated.`,
-        role: deactivated
+      return res.status(400).json({
+        error: `Cannot delete role "${role.name}" because it has ${role._count.users} active assigned user(s).`
       });
     }
     await prisma.role.delete({ where: { id } });
+    invalidateAuthCacheForCompany(req.tenantId);
     res.json({ message: `Role "${role.name}" removed successfully.` });
   } catch (error) {
     console.error("Failed to delete role:", error);
@@ -14157,9 +14759,10 @@ var roles_default = router20;
 // server/routes/permissions.ts
 import { Router as Router21 } from "express";
 var router21 = Router21();
+router21.use(requireTenantContext);
 router21.get("/configurations", requireAuth, async (req, res) => {
   try {
-    const configurations = await getConfigurations();
+    const configurations = await getConfigurations(req.tenantId);
     res.json(configurations);
   } catch (error) {
     if (error instanceof PermissionServiceError) {
@@ -14172,7 +14775,7 @@ router21.get("/configurations", requireAuth, async (req, res) => {
 router21.post("/configurations", requireAuth, requireUnrestricted, async (req, res) => {
   try {
     const { name, key } = req.body || {};
-    const created = await createConfiguration(req.user, { name, key });
+    const created = await createConfiguration(req.user, { name, key }, req.tenantId);
     res.status(201).json(created);
   } catch (error) {
     if (error instanceof PermissionServiceError) {
@@ -14222,6 +14825,7 @@ init_prisma();
 import { Router as Router22 } from "express";
 init_authorizationService();
 var router22 = Router22();
+router22.use(requireTenantContext);
 var LEAVE_TYPES = ["Annual Leave", "Sick Leave", "Personal Leave", "Unpaid Leave", "Other"];
 var DAY_TYPES = ["Full day", "Half day"];
 router22.get("/", requireAuth, async (req, res) => {
@@ -14229,8 +14833,8 @@ router22.get("/", requireAuth, async (req, res) => {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const { status, scope, startDate, endDate, search, page, limit } = req.query;
-    const isCEOorCTO = ctx.isExecutive || ctx.roleRank <= 2 || user.role === "CEO" || user.role === "CTO" || ctx.roleName === "CTO";
-    const where = {};
+    const isCEOorCTO = ctx.isExecutive || ctx.roleRank <= 2;
+    const where = { companyId: req.tenantId };
     if (!isCEOorCTO || scope === "mine") {
       where.requestedBy = user.id;
     } else if (scope === "subordinates" || scope === "pending_review") {
@@ -14363,15 +14967,16 @@ router22.get("/summary", requireAuth, async (req, res) => {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const now = /* @__PURE__ */ new Date();
+    const companyId = req.tenantId;
     const [myLeaves, teamLeavesData] = await Promise.all([
       prisma.leaveRequest.findMany({
-        where: { requestedBy: user.id },
+        where: { companyId, requestedBy: user.id },
         select: { status: true, startDate: true, endDate: true }
       }),
       ctx.isExecutive || ctx.allSubordinateIds.length > 0 ? (async () => {
-        const subordinateIds = ctx.isExecutive ? (await prisma.user.findMany({ select: { id: true } })).map((u) => u.id).filter((id) => id !== user.id) : ctx.allSubordinateIds;
+        const subordinateIds = ctx.isExecutive ? (await prisma.user.findMany({ where: { companyId, deletedAt: null }, select: { id: true } })).map((u) => u.id).filter((id) => id !== user.id) : ctx.allSubordinateIds;
         const leaves = await prisma.leaveRequest.findMany({
-          where: { requestedBy: { in: subordinateIds } },
+          where: { companyId, requestedBy: { in: subordinateIds } },
           select: { status: true, startDate: true, endDate: true }
         });
         return { subordinateIds, leaves };
@@ -14436,8 +15041,10 @@ router22.post("/", requireAuth, async (req, res) => {
     if (endMs < startMs) {
       return res.status(400).json({ error: "End date cannot be before start date." });
     }
+    const companyId = req.tenantId;
     const overlapping = await prisma.leaveRequest.findFirst({
       where: {
+        companyId,
         requestedBy: user.id,
         status: { in: ["Pending", "Approved"] },
         startDate: { lte: end },
@@ -14449,10 +15056,11 @@ router22.post("/", requireAuth, async (req, res) => {
         error: `You already have a ${overlapping.status.toLowerCase()} leave request for overlapping dates (${new Date(overlapping.startDate).toLocaleDateString()} \u2013 ${new Date(overlapping.endDate).toLocaleDateString()}).`
       });
     }
-    const isCEOUser = user.role === "CEO" || ctx.isExecutive && ctx.roleRank === 1;
+    const isCEOUser = ctx.isExecutive && ctx.roleRank === 1;
     const approver = isCEOUser ? null : await getLeaveApprover(user.id);
     const leave = await prisma.leaveRequest.create({
       data: {
+        companyId,
         requestedBy: user.id,
         startDate: start,
         endDate: end,
@@ -14489,6 +15097,7 @@ router22.post("/", requireAuth, async (req, res) => {
       try {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: approver.id,
             title: "New Leave Request Pending Review",
             message: `${user.name} submitted a ${leaveType} request (${dayType || "Full day"}) for your review.`,
@@ -14544,8 +15153,8 @@ router22.post("/:id/decide", requireAuth, async (req, res) => {
     if ((normalizedAction === "SEND_BACK" || normalizedAction === "REJECT") && !trimmedNote) {
       return res.status(400).json({ error: "A review note is required when sending back or declining a request." });
     }
-    const leave = await prisma.leaveRequest.findUnique({
-      where: { id },
+    const leave = await prisma.leaveRequest.findFirst({
+      where: { id, companyId: req.tenantId },
       include: {
         requester: {
           select: { id: true, name: true, role: true, department: true }
@@ -14597,6 +15206,7 @@ router22.post("/:id/decide", requireAuth, async (req, res) => {
     try {
       await prisma.notification.create({
         data: {
+          companyId: req.tenantId,
           userId: leave.requestedBy,
           title: `Leave Request ${updatedStatus}`,
           message: `Your ${leave.leaveType} request was ${updatedStatus.toLowerCase()} by ${user.name}.`,
@@ -14618,7 +15228,9 @@ var handleWithdraw = async (req, res) => {
     const { id } = req.params;
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
-    const leave = await prisma.leaveRequest.findUnique({ where: { id } });
+    const leave = await prisma.leaveRequest.findFirst({
+      where: { id, companyId: req.tenantId }
+    });
     if (!leave) {
       return res.status(404).json({ error: "Leave request not found." });
     }
@@ -14642,6 +15254,1420 @@ router22.delete("/:id/withdraw", requireAuth, handleWithdraw);
 router22.delete("/:id", requireAuth, handleWithdraw);
 var leave_default = router22;
 
+// server/routes/employeeCorner.ts
+init_prisma();
+import path5 from "path";
+import { Router as Router23 } from "express";
+import multer5 from "multer";
+import { z as z3 } from "zod";
+
+// server/services/externalHrAdapter.ts
+function deriveMockEmployeeId(userId) {
+  let hash = 0;
+  for (let i = 0; i < userId.length; i++) {
+    hash = (hash * 31 + userId.charCodeAt(i)) % 9e3;
+  }
+  const num = 100 + Math.abs(hash) % 900;
+  return `EMP-${String(num).padStart(4, "0")}`;
+}
+async function fetchExternalEmployeeProfile(user) {
+  const employeeId = deriveMockEmployeeId(user.id);
+  const fullName = user.name && user.name.trim() || user.email.split("@")[0] || "Employee";
+  return {
+    fullName,
+    profilePhotoUrl: user.avatarUrl || null,
+    employeeId,
+    officialEmail: user.email,
+    contactNumber: user.phone || "Not Configured",
+    address: "Not Configured",
+    department: user.department || "Operations",
+    designation: user.role || "Staff Member",
+    reportingManager: "Reporting Lead",
+    dateOfJoining: "2025-04-01",
+    employmentType: "Full-Time",
+    employmentStatus: "Active",
+    officeLocation: "Head Office",
+    isMockData: true,
+    lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// server/utils/experienceLetterPdf.ts
+import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+function getBranding() {
+  return {
+    companyName: sanitizeWinAnsi(process.env.COMPANY_NAME || "PugArch Technology Pvt. Ltd."),
+    companyAddress: sanitizeWinAnsi(process.env.COMPANY_ADDRESS || "Nagpur, Maharashtra, India"),
+    signatoryName: sanitizeWinAnsi(process.env.SIGNATORY_NAME || "Authorized Signatory"),
+    signatoryTitle: sanitizeWinAnsi(process.env.SIGNATORY_TITLE || "Director of Operations")
+  };
+}
+function sanitizeWinAnsi(input) {
+  if (!input) return "";
+  return String(input).replace(/[\u2018\u2019\u201A]/g, "'").replace(/[\u201C\u201D\u201E]/g, '"').replace(/[\u2013\u2014\u2212]/g, "-").replace(/\u2026/g, "...").replace(/\u2022/g, "*").replace(/\u20B9/g, "INR ").replace(/[\u00A0\u2000-\u200B\uFEFF]/g, " ").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[^\x0A\x20-\x7E\xA0-\xFF]/g, "");
+}
+function formatDateReadable(value) {
+  if (!value) return "N/A";
+  const dt = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(dt.getTime())) return "N/A";
+  return sanitizeWinAnsi(
+    dt.toLocaleDateString("en-US", {
+      year: "numeric",
+      month: "long",
+      day: "numeric"
+    })
+  );
+}
+function drawWrappedText(page, text, options) {
+  const { x, maxWidth, font, size, lineHeight, color = rgb(0.12, 0.12, 0.14) } = options;
+  let currentY = options.y;
+  const paragraphs = sanitizeWinAnsi(text).split("\n");
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      currentY -= lineHeight * 0.6;
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let line = "";
+    for (const word of words) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
+        line = candidate;
+      } else {
+        if (line) {
+          page.drawText(line, { x, y: currentY, size, font, color });
+          currentY -= lineHeight;
+        }
+        line = word;
+      }
+    }
+    if (line) {
+      page.drawText(line, { x, y: currentY, size, font, color });
+      currentY -= lineHeight;
+    }
+  }
+  return currentY;
+}
+async function generateExperienceLetterPdf(record) {
+  const branding = getBranding();
+  const pdfDoc = await PDFDocument.create();
+  const page = pdfDoc.addPage([595.28, 841.89]);
+  const { width, height } = page.getSize();
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const marginX = 56;
+  const contentWidth = width - marginX * 2;
+  const darkInk = rgb(0.1, 0.11, 0.14);
+  const mutedInk = rgb(0.38, 0.41, 0.46);
+  const accentColor = rgb(0.24, 0.27, 0.72);
+  const borderColor = rgb(0.84, 0.85, 0.88);
+  let y = height - 60;
+  page.drawText(branding.companyName, {
+    x: marginX,
+    y,
+    size: 18,
+    font: fontBold,
+    color: darkInk
+  });
+  y -= 18;
+  page.drawText(branding.companyAddress, {
+    x: marginX,
+    y,
+    size: 10,
+    font: fontRegular,
+    color: mutedInk
+  });
+  y -= 16;
+  page.drawLine({
+    start: { x: marginX, y },
+    end: { x: width - marginX, y },
+    thickness: 1.5,
+    color: accentColor
+  });
+  y -= 28;
+  const issueDateStr = formatDateReadable(record.letterIssueDate || /* @__PURE__ */ new Date());
+  const issueYear = new Date(record.letterIssueDate || Date.now()).getFullYear() || (/* @__PURE__ */ new Date()).getFullYear();
+  const safeEmpId = sanitizeWinAnsi(record.employeeId || "EMP");
+  const refText = `Ref: EXP/${safeEmpId}/${issueYear}`;
+  page.drawText(refText, {
+    x: marginX,
+    y,
+    size: 10,
+    font: fontBold,
+    color: darkInk
+  });
+  const dateLabel = `Date: ${issueDateStr}`;
+  const dateWidth = fontRegular.widthOfTextAtSize(dateLabel, 10);
+  page.drawText(dateLabel, {
+    x: width - marginX - dateWidth,
+    y,
+    size: 10,
+    font: fontRegular,
+    color: darkInk
+  });
+  y -= 42;
+  const heading = "TO WHOMSOEVER IT MAY CONCERN";
+  const headingWidth = fontBold.widthOfTextAtSize(heading, 13);
+  page.drawText(heading, {
+    x: (width - headingWidth) / 2,
+    y,
+    size: 13,
+    font: fontBold,
+    color: darkInk
+  });
+  page.drawLine({
+    start: { x: (width - headingWidth) / 2, y: y - 3 },
+    end: { x: (width + headingWidth) / 2, y: y - 3 },
+    thickness: 1,
+    color: darkInk
+  });
+  y -= 38;
+  const safeName = sanitizeWinAnsi(record.employeeName);
+  const safeDesignation = sanitizeWinAnsi(record.designation);
+  const safeDepartment = sanitizeWinAnsi(record.department);
+  const dojStr = formatDateReadable(record.dateOfJoining);
+  const lwdStr = record.lastWorkingDate ? formatDateReadable(record.lastWorkingDate) : null;
+  const tenurePhrase = lwdStr ? `from ${dojStr} to ${lwdStr}.` : `since ${dojStr} and continues to be employed with the organization as of the date of this letter.`;
+  const bodyParagraph1 = `This is to certify that ${safeName} (Employee ID: ${safeEmpId}) was employed with ${branding.companyName} in the capacity of ${safeDesignation} within the ${safeDepartment} department, ${tenurePhrase}`;
+  y = drawWrappedText(page, bodyParagraph1, {
+    x: marginX,
+    y,
+    maxWidth: contentWidth,
+    font: fontRegular,
+    size: 11,
+    lineHeight: 18,
+    color: darkInk
+  });
+  y -= 14;
+  const bodyParagraph2 = `During their tenure with us, ${safeName} demonstrated professionalism, dedication, and strong competence in discharging their assigned responsibilities. Their conduct and performance were found to be satisfactory.`;
+  y = drawWrappedText(page, bodyParagraph2, {
+    x: marginX,
+    y,
+    maxWidth: contentWidth,
+    font: fontRegular,
+    size: 11,
+    lineHeight: 18,
+    color: darkInk
+  });
+  y -= 14;
+  if (record.remarks && sanitizeWinAnsi(record.remarks).trim()) {
+    const remarksText = `Additional Remarks: ${sanitizeWinAnsi(record.remarks).trim()}`;
+    y = drawWrappedText(page, remarksText, {
+      x: marginX,
+      y,
+      maxWidth: contentWidth,
+      font: fontRegular,
+      size: 10.5,
+      lineHeight: 17,
+      color: mutedInk
+    });
+    y -= 14;
+  }
+  const closingParagraph = `We wish ${safeName} every success in all future endeavors.`;
+  y = drawWrappedText(page, closingParagraph, {
+    x: marginX,
+    y,
+    maxWidth: contentWidth,
+    font: fontRegular,
+    size: 11,
+    lineHeight: 18,
+    color: darkInk
+  });
+  y = Math.min(y - 44, 240);
+  page.drawText(`For ${branding.companyName}`, {
+    x: marginX,
+    y,
+    size: 11,
+    font: fontBold,
+    color: darkInk
+  });
+  y -= 56;
+  const sigLineY = y + 10;
+  if (record.signatureImage) {
+    try {
+      const sigImg = record.signatureImage.mimeType === "image/png" ? await pdfDoc.embedPng(record.signatureImage.buffer) : await pdfDoc.embedJpg(record.signatureImage.buffer);
+      const dims = sigImg.scaleToFit(150, 44);
+      page.drawImage(sigImg, {
+        x: marginX,
+        y: sigLineY + 4,
+        width: dims.width,
+        height: dims.height
+      });
+    } catch (err) {
+      console.warn("[ExperienceLetterPdf] Failed to embed signature image:", err);
+    }
+  }
+  if (record.stampImage) {
+    try {
+      const stampImg = record.stampImage.mimeType === "image/png" ? await pdfDoc.embedPng(record.stampImage.buffer) : await pdfDoc.embedJpg(record.stampImage.buffer);
+      const dims = stampImg.scaleToFit(95, 76);
+      page.drawImage(stampImg, {
+        x: marginX + 200,
+        y: sigLineY - 24,
+        width: dims.width,
+        height: dims.height
+      });
+    } catch (err) {
+      console.warn("[ExperienceLetterPdf] Failed to embed stamp image:", err);
+    }
+  }
+  page.drawLine({
+    start: { x: marginX, y: sigLineY },
+    end: { x: marginX + 180, y: sigLineY },
+    thickness: 0.75,
+    color: borderColor
+  });
+  page.drawText(branding.signatoryName, {
+    x: marginX,
+    y: y - 4,
+    size: 11,
+    font: fontBold,
+    color: darkInk
+  });
+  page.drawText(branding.signatoryTitle, {
+    x: marginX,
+    y: y - 20,
+    size: 10,
+    font: fontRegular,
+    color: mutedInk
+  });
+  page.drawLine({
+    start: { x: marginX, y: 58 },
+    end: { x: width - marginX, y: 58 },
+    thickness: 0.5,
+    color: borderColor
+  });
+  page.drawText(
+    sanitizeWinAnsi(`${branding.companyName} | System-generated Experience Letter (${refText})`),
+    {
+      x: marginX,
+      y: 42,
+      size: 8.5,
+      font: fontRegular,
+      color: mutedInk
+    }
+  );
+  const bytes = await pdfDoc.save();
+  return Buffer.from(bytes);
+}
+
+// server/routes/employeeCorner.ts
+var router23 = Router23();
+router23.use(requireTenantContext);
+var MAX_EXPERIENCE_PDF_BYTES = Math.floor(4.5 * 1024 * 1024);
+var upload3 = multer5({
+  storage: multer5.memoryStorage(),
+  limits: {
+    fileSize: MAX_EXPERIENCE_PDF_BYTES
+  }
+});
+var ALLOWED_STATUSES = ["NOT_ELIGIBLE", "PROCESSING", "AVAILABLE"];
+var ALLOWED_SOURCE_TYPES = ["GENERATED", "UPLOADED"];
+var ExperienceLetterUpsertSchema = z3.object({
+  employeeName: z3.string().trim().min(1, "Employee name is required").max(120, "Employee name max 120 characters"),
+  employeeId: z3.string().trim().min(1, "Employee ID is required").max(60, "Employee ID max 60 characters"),
+  designation: z3.string().trim().min(1, "Designation is required").max(120, "Designation max 120 characters"),
+  department: z3.string().trim().min(1, "Department is required").max(120, "Department max 120 characters"),
+  dateOfJoining: z3.string().min(1, "Date of joining is required"),
+  lastWorkingDate: z3.string().nullable().optional(),
+  letterIssueDate: z3.string().nullable().optional(),
+  status: z3.enum(ALLOWED_STATUSES),
+  sourceType: z3.enum(ALLOWED_SOURCE_TYPES),
+  remarks: z3.string().trim().max(1e3, "Remarks max 1000 characters").nullable().optional()
+}).superRefine((data, ctx) => {
+  const doj = new Date(data.dateOfJoining);
+  if (Number.isNaN(doj.getTime())) {
+    ctx.addIssue({
+      code: z3.ZodIssueCode.custom,
+      message: "Invalid date of joining",
+      path: ["dateOfJoining"]
+    });
+  }
+  if (data.lastWorkingDate) {
+    const lwd = new Date(data.lastWorkingDate);
+    if (Number.isNaN(lwd.getTime())) {
+      ctx.addIssue({
+        code: z3.ZodIssueCode.custom,
+        message: "Invalid last working date",
+        path: ["lastWorkingDate"]
+      });
+    } else if (!Number.isNaN(doj.getTime()) && lwd.getTime() < doj.getTime()) {
+      ctx.addIssue({
+        code: z3.ZodIssueCode.custom,
+        message: "Last working date cannot be earlier than date of joining",
+        path: ["lastWorkingDate"]
+      });
+    }
+  }
+  if (data.letterIssueDate) {
+    const issue = new Date(data.letterIssueDate);
+    if (Number.isNaN(issue.getTime())) {
+      ctx.addIssue({
+        code: z3.ZodIssueCode.custom,
+        message: "Invalid letter issue date",
+        path: ["letterIssueDate"]
+      });
+    }
+  }
+});
+function sanitizePdfFileName(rawName, fallback = "document.pdf") {
+  const base = path5.basename(String(rawName || fallback)).trim() || fallback;
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return cleaned.toLowerCase().endsWith(".pdf") ? cleaned : `${cleaned}.pdf`;
+}
+function isPdfBuffer(buffer) {
+  if (!buffer || buffer.length < 5) return false;
+  return buffer[0] === 37 && // %
+  buffer[1] === 80 && // P
+  buffer[2] === 68 && // D
+  buffer[3] === 70 && // F
+  buffer[4] === 45;
+}
+var SIGNATURE_CONFIG_KEY = "EXP_LETTER_SIGNATURE_KEY";
+var STAMP_CONFIG_KEY = "EXP_LETTER_STAMP_KEY";
+function detectImageMime(buffer) {
+  if (!buffer || buffer.length < 4) return null;
+  if (buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71) {
+    return "image/png";
+  }
+  if (buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) {
+    return "image/jpeg";
+  }
+  return null;
+}
+async function loadEmbeddedLetterAssets(companyId) {
+  try {
+    const configs = await prisma.configuration.findMany({
+      where: { companyId, key: { in: [SIGNATURE_CONFIG_KEY, STAMP_CONFIG_KEY] } }
+    });
+    const sigKey = configs.find((c) => c.key === SIGNATURE_CONFIG_KEY)?.name;
+    const stampKey = configs.find((c) => c.key === STAMP_CONFIG_KEY)?.name;
+    const loadOne = async (key) => {
+      if (!key) return null;
+      try {
+        const stored = await getFromS3(key);
+        const mimeType = detectImageMime(stored.buffer);
+        if (!mimeType) return null;
+        return { buffer: stored.buffer, mimeType };
+      } catch {
+        return null;
+      }
+    };
+    const [signatureImage, stampImage] = await Promise.all([loadOne(sigKey), loadOne(stampKey)]);
+    return { signatureImage, stampImage };
+  } catch {
+    return { signatureImage: null, stampImage: null };
+  }
+}
+function streamPdfResponse(res, buffer, fileName, inline) {
+  const safeName = sanitizePdfFileName(fileName);
+  const dispositionType = inline ? "inline" : "attachment";
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Content-Disposition", `${dispositionType}; filename="${safeName}"`);
+  return res.send(buffer);
+}
+function sanitizeExperienceLetterRecord(record) {
+  if (!record) return null;
+  const { fileKey, ...rest } = record;
+  return {
+    ...rest,
+    hasUploadedFile: Boolean(fileKey)
+  };
+}
+function requireEmployeeCornerAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: "Unauthorized: Authentication required." });
+  }
+  if (!isUnrestrictedUser(req.user) && !req.user.canManageUsers) {
+    return res.status(403).json({
+      error: "Forbidden: You do not have permission to manage employee experience letters."
+    });
+  }
+  return next();
+}
+async function resolveManagedTargetUser(req, res, targetUserId) {
+  const targetUser = await prisma.user.findFirst({
+    where: { id: targetUserId, companyId: req.tenantId },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      deletedAt: true,
+      roleDefinition: {
+        select: {
+          rank: true,
+          bypassPermissions: true
+        }
+      }
+    }
+  });
+  if (!targetUser || targetUser.deletedAt !== null) {
+    res.status(404).json({ error: "Target user not found." });
+    return null;
+  }
+  const targetRank = targetUser.roleDefinition?.rank ?? 3;
+  const actorUnrestricted = isUnrestrictedUser(req.user);
+  if (!actorUnrestricted && (!canManageTargetRank(req.user, targetRank) || targetUser.roleDefinition?.bypassPermissions)) {
+    res.status(403).json({
+      error: "Forbidden: Insufficient hierarchy privileges to manage this employee."
+    });
+    return null;
+  }
+  return targetUser;
+}
+router23.get("/profile", requireAuth, async (req, res) => {
+  try {
+    const profile = await fetchExternalEmployeeProfile(req.user);
+    return res.json(profile);
+  } catch (error) {
+    console.error("[EmployeeCorner] Failed to fetch profile:", error);
+    return res.status(500).json({ error: "Failed to load employee profile." });
+  }
+});
+router23.get("/experience-letter", requireAuth, async (req, res) => {
+  try {
+    const record = await prisma.experienceLetter.findFirst({
+      where: { userId: req.user.id, companyId: req.tenantId }
+    });
+    if (!record) {
+      return res.json({
+        status: "NOT_ELIGIBLE",
+        sourceType: "GENERATED",
+        employeeName: req.user.name || "",
+        employeeId: null,
+        designation: null,
+        department: null,
+        dateOfJoining: null,
+        lastWorkingDate: null,
+        letterIssueDate: null,
+        fileName: null,
+        remarks: null
+      });
+    }
+    return res.json(sanitizeExperienceLetterRecord(record));
+  } catch (error) {
+    console.error("[EmployeeCorner] Failed to load experience letter:", error);
+    return res.status(500).json({ error: "Failed to load experience letter status." });
+  }
+});
+router23.get("/experience-letter/pdf", requireAuth, async (req, res) => {
+  try {
+    const inline = req.query.inline === "true";
+    const record = await prisma.experienceLetter.findFirst({
+      where: { userId: req.user.id, companyId: req.tenantId }
+    });
+    if (!record || record.status !== "AVAILABLE") {
+      return res.status(403).json({ error: "Experience letter is not available for download yet." });
+    }
+    const downloadName = record.fileName || `Experience_Letter_${record.employeeId}.pdf`;
+    if (record.sourceType === "UPLOADED") {
+      if (!record.fileKey) {
+        return res.status(404).json({ error: "Uploaded experience letter file not found." });
+      }
+      try {
+        const stored = await getFromS3(record.fileKey);
+        return streamPdfResponse(res, stored.buffer, downloadName, inline);
+      } catch {
+        return res.status(404).json({ error: "Uploaded experience letter file could not be retrieved." });
+      }
+    }
+    const assets = await loadEmbeddedLetterAssets(req.tenantId);
+    const buffer = await generateExperienceLetterPdf({
+      ...record,
+      ...assets
+    });
+    return streamPdfResponse(res, buffer, downloadName, inline);
+  } catch (error) {
+    console.error("[EmployeeCorner] Failed to stream experience letter PDF:", error);
+    return res.status(500).json({ error: "Failed to generate experience letter PDF." });
+  }
+});
+router23.get(
+  "/admin/experience-letters",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+      const rawPage = Number.parseInt(String(req.query.page || "1"), 10);
+      const rawLimit = Number.parseInt(String(req.query.limit || "20"), 10);
+      const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+      const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 20;
+      const skip = (page - 1) * limit;
+      const where = {
+        companyId: req.tenantId,
+        deletedAt: null
+      };
+      if (search) {
+        where.OR = [
+          { name: { contains: search, mode: "insensitive" } },
+          { email: { contains: search, mode: "insensitive" } },
+          { department: { contains: search, mode: "insensitive" } },
+          {
+            experienceLetter: {
+              is: {
+                employeeId: { contains: search, mode: "insensitive" }
+              }
+            }
+          }
+        ];
+      }
+      const [total, users] = await Promise.all([
+        prisma.user.count({ where }),
+        prisma.user.findMany({
+          where,
+          orderBy: { name: "asc" },
+          skip,
+          take: limit,
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            department: true,
+            experienceLetter: true
+          }
+        })
+      ]);
+      const items = users.map((u) => ({
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        role: u.role,
+        department: u.department,
+        experienceLetter: sanitizeExperienceLetterRecord(u.experienceLetter)
+      }));
+      return res.json({
+        items,
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      });
+    } catch (error) {
+      console.error("[EmployeeCorner] Admin list experience letters failed:", error);
+      return res.status(500).json({ error: "Failed to load experience letters." });
+    }
+  }
+);
+router23.put(
+  "/admin/experience-letters/:userId",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const targetUser = await resolveManagedTargetUser(req, res, userId);
+      if (!targetUser) return;
+      const validation = ExperienceLetterUpsertSchema.safeParse(req.body);
+      if (!validation.success) {
+        return res.status(400).json({
+          error: validation.error.issues[0]?.message || "Invalid experience letter input."
+        });
+      }
+      const data = validation.data;
+      const existing = await prisma.experienceLetter.findUnique({
+        where: { userId }
+      });
+      if (data.sourceType === "UPLOADED" && data.status === "AVAILABLE" && !existing?.fileKey) {
+        return res.status(400).json({
+          error: "Upload a signed PDF before marking an uploaded letter as Available, or switch sourceType to GENERATED."
+        });
+      }
+      let nextFileKey = existing?.fileKey ?? null;
+      let nextFileName = existing?.fileName ?? null;
+      if (data.sourceType === "GENERATED") {
+        if (existing?.fileKey) {
+          await deleteFromS3(existing.fileKey);
+        }
+        nextFileKey = null;
+        nextFileName = sanitizePdfFileName(`Experience_Letter_${data.employeeId}.pdf`);
+      } else if (!nextFileName) {
+        nextFileName = sanitizePdfFileName(`Experience_Letter_${data.employeeId}.pdf`);
+      }
+      const saved = await prisma.experienceLetter.upsert({
+        where: { userId },
+        create: {
+          companyId: req.tenantId,
+          userId,
+          employeeName: data.employeeName,
+          employeeId: data.employeeId,
+          designation: data.designation,
+          department: data.department,
+          dateOfJoining: new Date(data.dateOfJoining),
+          lastWorkingDate: data.lastWorkingDate ? new Date(data.lastWorkingDate) : null,
+          letterIssueDate: data.letterIssueDate ? new Date(data.letterIssueDate) : null,
+          status: data.status,
+          sourceType: data.sourceType,
+          fileKey: nextFileKey,
+          fileName: nextFileName,
+          remarks: data.remarks || null,
+          issuedById: req.user.id
+        },
+        update: {
+          employeeName: data.employeeName,
+          employeeId: data.employeeId,
+          designation: data.designation,
+          department: data.department,
+          dateOfJoining: new Date(data.dateOfJoining),
+          lastWorkingDate: data.lastWorkingDate ? new Date(data.lastWorkingDate) : null,
+          letterIssueDate: data.letterIssueDate ? new Date(data.letterIssueDate) : null,
+          status: data.status,
+          sourceType: data.sourceType,
+          fileKey: nextFileKey,
+          fileName: nextFileName,
+          remarks: data.remarks || null,
+          issuedById: req.user.id
+        }
+      });
+      return res.json(sanitizeExperienceLetterRecord(saved));
+    } catch (error) {
+      console.error("[EmployeeCorner] Admin upsert experience letter failed:", error);
+      return res.status(500).json({ error: "Failed to save experience letter." });
+    }
+  }
+);
+router23.post(
+  "/admin/experience-letters/:userId/upload",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  fileUploadLimiter,
+  upload3.single("file"),
+  async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const targetUser = await resolveManagedTargetUser(req, res, userId);
+      if (!targetUser) return;
+      const existing = await prisma.experienceLetter.findUnique({
+        where: { userId }
+      });
+      if (!existing) {
+        return res.status(400).json({
+          error: "Save employee experience letter metadata before uploading a PDF."
+        });
+      }
+      if (!req.file) {
+        return res.status(400).json({ error: "A PDF file must be provided for upload." });
+      }
+      const ext = path5.extname(req.file.originalname || "").toLowerCase();
+      if (ext !== ".pdf" || !isPdfBuffer(req.file.buffer)) {
+        return res.status(400).json({
+          error: "Invalid file: only genuine PDF documents (%PDF-) with a .pdf extension are allowed."
+        });
+      }
+      let nextStatus = existing.status;
+      if (typeof req.body?.status === "string" && req.body.status.trim()) {
+        const candidateStatus = req.body.status.trim();
+        if (!ALLOWED_STATUSES.includes(candidateStatus)) {
+          return res.status(400).json({ error: "Invalid experience letter status." });
+        }
+        nextStatus = candidateStatus;
+      }
+      const safeFileName = sanitizePdfFileName(
+        req.file.originalname || `Experience_Letter_${existing.employeeId}.pdf`
+      );
+      const storageKey = `tenants/${req.tenantId}/experience-letters/${userId}/${Date.now()}.pdf`;
+      const s3Result = await uploadToS3({
+        key: storageKey,
+        body: req.file.buffer,
+        contentType: "application/pdf"
+      });
+      if (existing.fileKey && existing.fileKey !== s3Result.s3Key) {
+        await deleteFromS3(existing.fileKey);
+      }
+      const updated = await prisma.experienceLetter.update({
+        where: { userId },
+        data: {
+          sourceType: "UPLOADED",
+          fileKey: s3Result.s3Key,
+          fileName: safeFileName,
+          status: nextStatus,
+          issuedById: req.user.id
+        }
+      });
+      return res.json(sanitizeExperienceLetterRecord(updated));
+    } catch (error) {
+      console.error("[EmployeeCorner] Admin upload experience letter PDF failed:", error);
+      return res.status(500).json({ error: "Failed to upload experience letter PDF." });
+    }
+  }
+);
+router23.get(
+  "/admin/experience-letters/:userId/pdf",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const inline = req.query.inline === "true";
+      const targetUser = await resolveManagedTargetUser(req, res, userId);
+      if (!targetUser) return;
+      const record = await prisma.experienceLetter.findUnique({
+        where: { userId }
+      });
+      if (!record) {
+        return res.status(404).json({ error: "Experience letter record not found for this employee." });
+      }
+      const downloadName = record.fileName || `Experience_Letter_${record.employeeId}.pdf`;
+      if (record.sourceType === "UPLOADED") {
+        if (!record.fileKey) {
+          return res.status(404).json({ error: "No uploaded PDF file is stored for this employee." });
+        }
+        try {
+          const stored = await getFromS3(record.fileKey);
+          return streamPdfResponse(res, stored.buffer, downloadName, inline);
+        } catch {
+          return res.status(404).json({ error: "Uploaded experience letter file could not be retrieved." });
+        }
+      }
+      const assets = await loadEmbeddedLetterAssets(req.tenantId);
+      const buffer = await generateExperienceLetterPdf({
+        ...record,
+        ...assets
+      });
+      return streamPdfResponse(res, buffer, downloadName, inline);
+    } catch (error) {
+      console.error("[EmployeeCorner] Admin preview experience letter PDF failed:", error);
+      return res.status(500).json({ error: "Failed to generate experience letter PDF preview." });
+    }
+  }
+);
+router23.delete(
+  "/admin/experience-letters/:userId/pdf",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const targetUser = await resolveManagedTargetUser(req, res, userId);
+      if (!targetUser) return;
+      const existing = await prisma.experienceLetter.findUnique({
+        where: { userId }
+      });
+      if (!existing) {
+        return res.status(404).json({ error: "Experience letter record not found." });
+      }
+      if (existing.fileKey) {
+        await deleteFromS3(existing.fileKey);
+      }
+      const updated = await prisma.experienceLetter.update({
+        where: { userId },
+        data: {
+          fileKey: null,
+          sourceType: "GENERATED",
+          fileName: sanitizePdfFileName(`Experience_Letter_${existing.employeeId}.pdf`),
+          issuedById: req.user.id
+        }
+      });
+      return res.json(sanitizeExperienceLetterRecord(updated));
+    } catch (error) {
+      console.error("[EmployeeCorner] Admin delete uploaded PDF failed:", error);
+      return res.status(500).json({ error: "Failed to remove uploaded experience letter PDF." });
+    }
+  }
+);
+async function getAssetStatusPayload(companyId) {
+  const configs = await prisma.configuration.findMany({
+    where: { companyId, key: { in: [SIGNATURE_CONFIG_KEY, STAMP_CONFIG_KEY] } },
+    select: { key: true }
+  });
+  const keys = new Set(configs.map((c) => c.key));
+  return {
+    hasSignature: keys.has(SIGNATURE_CONFIG_KEY),
+    hasStamp: keys.has(STAMP_CONFIG_KEY)
+  };
+}
+router23.get(
+  "/admin/experience-letter-assets",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      return res.json(await getAssetStatusPayload(req.tenantId));
+    } catch (error) {
+      console.error("[EmployeeCorner] Failed to get signature/stamp status:", error);
+      return res.status(500).json({ error: "Failed to load signature & stamp settings." });
+    }
+  }
+);
+router23.get(
+  "/admin/experience-letter-assets/:assetType/image",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      const { assetType } = req.params;
+      if (assetType !== "signature" && assetType !== "stamp") {
+        return res.status(400).json({ error: "Invalid asset type." });
+      }
+      const configKey = assetType === "signature" ? SIGNATURE_CONFIG_KEY : STAMP_CONFIG_KEY;
+      const config = await prisma.configuration.findUnique({
+        where: { companyId_key: { companyId: req.tenantId, key: configKey } }
+      });
+      if (!config?.name) {
+        return res.status(404).json({ error: "Asset not uploaded." });
+      }
+      const stored = await getFromS3(config.name);
+      const mimeType = detectImageMime(stored.buffer) || "image/png";
+      res.setHeader("Content-Type", mimeType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "private, no-store");
+      return res.send(stored.buffer);
+    } catch (error) {
+      console.error("[EmployeeCorner] Failed to stream signature/stamp image:", error);
+      return res.status(404).json({ error: "Asset image not found." });
+    }
+  }
+);
+router23.post(
+  "/admin/experience-letter-assets/:assetType",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  fileUploadLimiter,
+  upload3.single("file"),
+  async (req, res) => {
+    try {
+      const { assetType } = req.params;
+      if (assetType !== "signature" && assetType !== "stamp") {
+        return res.status(400).json({ error: "Invalid asset type. Expected signature or stamp." });
+      }
+      if (!req.file) {
+        return res.status(400).json({ error: "An image file (PNG or JPG) must be provided." });
+      }
+      const ext = path5.extname(req.file.originalname || "").toLowerCase();
+      const mimeType = detectImageMime(req.file.buffer);
+      if (![".png", ".jpg", ".jpeg"].includes(ext) || !mimeType) {
+        return res.status(400).json({
+          error: "Invalid image: only genuine PNG or JPG/JPEG files are supported for PDF embedding."
+        });
+      }
+      const companyId = req.tenantId;
+      const configKey = assetType === "signature" ? SIGNATURE_CONFIG_KEY : STAMP_CONFIG_KEY;
+      const existing = await prisma.configuration.findUnique({
+        where: { companyId_key: { companyId, key: configKey } }
+      });
+      const fileExt = mimeType === "image/png" ? "png" : "jpg";
+      const storageKey = `tenants/${companyId}/company-assets/${assetType}-${Date.now()}.${fileExt}`;
+      const s3Result = await uploadToS3({
+        key: storageKey,
+        body: req.file.buffer,
+        contentType: mimeType
+      });
+      if (existing?.name && existing.name !== s3Result.s3Key) {
+        await deleteFromS3(existing.name);
+      }
+      await prisma.configuration.upsert({
+        where: { companyId_key: { companyId, key: configKey } },
+        create: { companyId, key: configKey, name: s3Result.s3Key },
+        update: { name: s3Result.s3Key }
+      });
+      return res.json(await getAssetStatusPayload(companyId));
+    } catch (error) {
+      console.error("[EmployeeCorner] Failed to upload signature/stamp asset:", error);
+      return res.status(500).json({ error: "Failed to upload image." });
+    }
+  }
+);
+router23.delete(
+  "/admin/experience-letter-assets/:assetType",
+  requireAuth,
+  requireEmployeeCornerAdmin,
+  async (req, res) => {
+    try {
+      const { assetType } = req.params;
+      if (assetType !== "signature" && assetType !== "stamp") {
+        return res.status(400).json({ error: "Invalid asset type." });
+      }
+      const companyId = req.tenantId;
+      const configKey = assetType === "signature" ? SIGNATURE_CONFIG_KEY : STAMP_CONFIG_KEY;
+      const existing = await prisma.configuration.findUnique({
+        where: { companyId_key: { companyId, key: configKey } }
+      });
+      if (existing?.name) {
+        await deleteFromS3(existing.name);
+        await prisma.configuration.delete({
+          where: { companyId_key: { companyId, key: configKey } }
+        });
+      }
+      return res.json(await getAssetStatusPayload(companyId));
+    } catch (error) {
+      console.error("[EmployeeCorner] Failed to delete signature/stamp asset:", error);
+      return res.status(500).json({ error: "Failed to remove image." });
+    }
+  }
+);
+var employeeCorner_default = router23;
+
+// server/routes/superAdmin.ts
+init_prisma();
+import { Router as Router24 } from "express";
+import { z as z4 } from "zod";
+
+// server/services/companyProvisioner.ts
+async function provisionDefaultCompanyRoles(tx, companyId) {
+  const adminRole = await tx.role.create({
+    data: {
+      companyId,
+      name: "Company Admin",
+      rank: 1,
+      isSuperAdmin: false,
+      isSystemRole: true,
+      isExecutive: true,
+      canManageUsers: true,
+      bypassPermissions: true,
+      autoAddToProjects: true,
+      isActive: true
+    }
+  });
+  const projectManagerRole = await tx.role.create({
+    data: {
+      companyId,
+      name: "Project Manager",
+      rank: 2,
+      isSuperAdmin: false,
+      isSystemRole: false,
+      isExecutive: false,
+      canManageUsers: false,
+      bypassPermissions: false,
+      autoAddToProjects: false,
+      isActive: true
+    }
+  });
+  const teamMemberRole = await tx.role.create({
+    data: {
+      companyId,
+      name: "Team Member",
+      rank: 3,
+      isSuperAdmin: false,
+      isSystemRole: false,
+      isExecutive: false,
+      canManageUsers: false,
+      bypassPermissions: false,
+      autoAddToProjects: false,
+      isActive: true
+    }
+  });
+  return {
+    adminRole,
+    roles: [adminRole, projectManagerRole, teamMemberRole]
+  };
+}
+
+// server/routes/superAdmin.ts
+var router24 = Router24();
+router24.use(requireSuperAdmin);
+var SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+var ALLOWED_COMPANY_STATUSES = ["ACTIVE", "SUSPENDED"];
+function parsePositiveIntId(raw) {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+    return null;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+var CreateCompanySchema = z4.object({
+  name: z4.string().trim().min(2, "Company name must be at least 2 characters").max(120, "Company name max 120 characters"),
+  slug: z4.string().trim().toLowerCase().min(2, "Slug must be at least 2 characters").max(80, "Slug max 80 characters").regex(SLUG_REGEX, "Slug must contain only lowercase letters, numbers, and hyphens"),
+  contactEmail: z4.string().trim().optional().nullable(),
+  contactPhone: z4.string().trim().optional().nullable(),
+  address: z4.string().trim().max(500).optional().nullable(),
+  maxUsers: z4.number().int().min(1).nullable().optional(),
+  adminName: z4.string().trim().min(1, "Admin name is required").max(120),
+  adminEmail: z4.string().trim().min(1, "Admin email is required"),
+  adminPassword: z4.string().min(1, "Admin password is required"),
+  adminPhone: z4.string().trim().optional().nullable()
+});
+var UpdateCompanySchema = z4.object({
+  name: z4.string().trim().min(2).max(120).optional(),
+  slug: z4.string().trim().toLowerCase().min(2).max(80).regex(SLUG_REGEX, "Slug must contain only lowercase letters, numbers, and hyphens").optional(),
+  contactEmail: z4.string().trim().optional().nullable(),
+  contactPhone: z4.string().trim().optional().nullable(),
+  address: z4.string().trim().max(500).optional().nullable(),
+  logoUrl: z4.string().trim().max(500).optional().nullable(),
+  maxUsers: z4.number().int().min(1).nullable().optional(),
+  status: z4.enum(ALLOWED_COMPANY_STATUSES).optional()
+});
+var CreateCompanyAdminSchema = z4.object({
+  name: z4.string().trim().min(1, "Name is required").max(120),
+  email: z4.string().trim().min(1, "Email is required"),
+  password: z4.string().min(1, "Password is required"),
+  phone: z4.string().trim().optional().nullable()
+});
+var SANITIZED_USER_SELECT = {
+  id: true,
+  companyId: true,
+  name: true,
+  email: true,
+  phone: true,
+  role: true,
+  roleId: true,
+  department: true,
+  avatarUrl: true,
+  isSignupCompleted: true,
+  deletedAt: true,
+  createdAt: true,
+  updatedAt: true
+};
+router24.get("/companies", async (req, res) => {
+  try {
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const statusParam = typeof req.query.status === "string" ? req.query.status.trim().toUpperCase() : "";
+    const rawPage = Number.parseInt(String(req.query.page || "1"), 10);
+    const rawLimit = Number.parseInt(String(req.query.limit || "20"), 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 20;
+    const skip = (page - 1) * limit;
+    const where = {};
+    if (statusParam === "ACTIVE" || statusParam === "SUSPENDED") {
+      where.status = statusParam;
+    }
+    if (search) {
+      where.OR = [
+        { name: { contains: search, mode: "insensitive" } },
+        { slug: { contains: search, mode: "insensitive" } },
+        { contactEmail: { contains: search, mode: "insensitive" } }
+      ];
+    }
+    const [
+      filteredTotal,
+      companies,
+      totalCompanies,
+      activeCompanies,
+      suspendedCompanies,
+      totalUsers,
+      totalProjects
+    ] = await Promise.all([
+      prisma.company.count({ where }),
+      prisma.company.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip,
+        take: limit,
+        include: {
+          _count: {
+            select: {
+              users: true,
+              projects: true,
+              roles: true
+            }
+          }
+        }
+      }),
+      prisma.company.count(),
+      prisma.company.count({ where: { status: "ACTIVE" } }),
+      prisma.company.count({ where: { status: "SUSPENDED" } }),
+      prisma.user.count({ where: { companyId: { not: null }, deletedAt: null } }),
+      prisma.project.count()
+    ]);
+    return res.json({
+      items: companies,
+      total: filteredTotal,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(filteredTotal / limit)),
+      summary: {
+        totalCompanies,
+        activeCompanies,
+        suspendedCompanies,
+        totalUsers,
+        totalProjects
+      }
+    });
+  } catch (error) {
+    console.error("[SuperAdmin] List companies failed:", error);
+    return res.status(500).json({ error: "Failed to load companies." });
+  }
+});
+router24.post("/companies", async (req, res) => {
+  try {
+    const parsed = CreateCompanySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || "Invalid company onboarding payload."
+      });
+    }
+    const data = parsed.data;
+    if (data.contactEmail && !isValidEmail(data.contactEmail)) {
+      return res.status(400).json({ error: "Invalid company contact email format." });
+    }
+    if (data.contactPhone && !isValidPhone(data.contactPhone)) {
+      return res.status(400).json({ error: "Invalid company contact phone format." });
+    }
+    if (!isValidEmail(data.adminEmail)) {
+      return res.status(400).json({ error: "Invalid admin email format." });
+    }
+    if (data.adminPhone && !isValidPhone(data.adminPhone)) {
+      return res.status(400).json({ error: "Invalid admin phone format." });
+    }
+    const pwCheck = validatePassword(data.adminPassword);
+    if (!pwCheck.isValid) {
+      return res.status(400).json({
+        error: pwCheck.errors[0] || "Admin password does not meet security requirements.",
+        details: pwCheck.errors
+      });
+    }
+    const normalizedAdminEmail = normalizeEmail(data.adminEmail);
+    const normalizedAdminPhone = data.adminPhone ? normalizePhone(data.adminPhone) : null;
+    const [existingSlug, existingEmail] = await Promise.all([
+      prisma.company.findUnique({ where: { slug: data.slug }, select: { id: true } }),
+      prisma.user.findUnique({ where: { email: normalizedAdminEmail }, select: { id: true } })
+    ]);
+    if (existingSlug) {
+      return res.status(409).json({ error: "A company with this slug already exists." });
+    }
+    if (existingEmail) {
+      return res.status(409).json({ error: "A user with this admin email already exists." });
+    }
+    const passwordHash = hashPassword(data.adminPassword);
+    const result = await prisma.$transaction(async (tx) => {
+      const company = await tx.company.create({
+        data: {
+          name: data.name,
+          slug: data.slug,
+          status: "ACTIVE",
+          contactEmail: data.contactEmail ? normalizeEmail(data.contactEmail) : null,
+          contactPhone: data.contactPhone ? normalizePhone(data.contactPhone) : null,
+          address: data.address || null,
+          maxUsers: data.maxUsers ?? null
+        }
+      });
+      const { adminRole, roles } = await provisionDefaultCompanyRoles(tx, company.id);
+      const admin = await tx.user.create({
+        data: {
+          companyId: company.id,
+          name: data.adminName,
+          email: normalizedAdminEmail,
+          phone: normalizedAdminPhone,
+          password: passwordHash,
+          role: adminRole.name,
+          roleId: adminRole.id,
+          isSignupCompleted: true
+        },
+        select: SANITIZED_USER_SELECT
+      });
+      return { company, rolesCount: roles.length, admin };
+    });
+    return res.status(201).json(result);
+  } catch (error) {
+    if (error?.code === "P2002") {
+      return res.status(409).json({ error: "Company slug or admin email already exists." });
+    }
+    console.error("[SuperAdmin] Create company failed:", error);
+    return res.status(500).json({ error: "Failed to create company." });
+  }
+});
+router24.get("/companies/:companyId", async (req, res) => {
+  try {
+    const companyId = parsePositiveIntId(req.params.companyId);
+    if (companyId === null) {
+      return res.status(400).json({ error: "Invalid company ID." });
+    }
+    const rawPage = Number.parseInt(String(req.query.page || "1"), 10);
+    const rawLimit = Number.parseInt(String(req.query.limit || "20"), 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 20;
+    const skip = (page - 1) * limit;
+    const company = await prisma.company.findUnique({
+      where: { id: companyId }
+    });
+    if (!company) {
+      return res.status(404).json({ error: "Company not found." });
+    }
+    const [roles, totalUsers, users, projectCount] = await Promise.all([
+      prisma.role.findMany({
+        where: { companyId, isSuperAdmin: false },
+        orderBy: [{ rank: "asc" }, { name: "asc" }]
+      }),
+      prisma.user.count({ where: { companyId, deletedAt: null } }),
+      prisma.user.findMany({
+        where: { companyId, deletedAt: null },
+        orderBy: { createdAt: "desc" },
+        skip,
+        take: limit,
+        select: SANITIZED_USER_SELECT
+      }),
+      prisma.project.count({ where: { companyId } })
+    ]);
+    return res.json({
+      company,
+      roles,
+      users: {
+        items: users,
+        total: totalUsers,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(totalUsers / limit))
+      },
+      projectCount
+    });
+  } catch (error) {
+    console.error("[SuperAdmin] Get company details failed:", error);
+    return res.status(500).json({ error: "Failed to load company details." });
+  }
+});
+router24.patch("/companies/:companyId", async (req, res) => {
+  try {
+    const companyId = parsePositiveIntId(req.params.companyId);
+    if (companyId === null) {
+      return res.status(400).json({ error: "Invalid company ID." });
+    }
+    const parsed = UpdateCompanySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || "Invalid company update payload."
+      });
+    }
+    const existing = await prisma.company.findUnique({
+      where: { id: companyId }
+    });
+    if (!existing) {
+      return res.status(404).json({ error: "Company not found." });
+    }
+    const data = parsed.data;
+    if (data.contactEmail && !isValidEmail(data.contactEmail)) {
+      return res.status(400).json({ error: "Invalid contact email format." });
+    }
+    if (data.contactPhone && !isValidPhone(data.contactPhone)) {
+      return res.status(400).json({ error: "Invalid contact phone format." });
+    }
+    if (data.slug && data.slug !== existing.slug) {
+      const slugConflict = await prisma.company.findUnique({
+        where: { slug: data.slug },
+        select: { id: true }
+      });
+      if (slugConflict) {
+        return res.status(409).json({ error: "A company with this slug already exists." });
+      }
+    }
+    const updatePayload = {};
+    if (data.name !== void 0) updatePayload.name = data.name;
+    if (data.slug !== void 0) updatePayload.slug = data.slug;
+    if (data.contactEmail !== void 0) {
+      updatePayload.contactEmail = data.contactEmail ? normalizeEmail(data.contactEmail) : null;
+    }
+    if (data.contactPhone !== void 0) {
+      updatePayload.contactPhone = data.contactPhone ? normalizePhone(data.contactPhone) : null;
+    }
+    if (data.address !== void 0) updatePayload.address = data.address || null;
+    if (data.logoUrl !== void 0) updatePayload.logoUrl = data.logoUrl || null;
+    if (data.maxUsers !== void 0) updatePayload.maxUsers = data.maxUsers;
+    if (data.status !== void 0) updatePayload.status = data.status;
+    const updated = await prisma.company.update({
+      where: { id: companyId },
+      data: updatePayload
+    });
+    if (data.status !== void 0 && data.status !== existing.status) {
+      invalidateAuthCacheForCompany(companyId);
+    }
+    return res.json({ company: updated });
+  } catch (error) {
+    if (error?.code === "P2002") {
+      return res.status(409).json({ error: "A company with this slug already exists." });
+    }
+    console.error("[SuperAdmin] Update company failed:", error);
+    return res.status(500).json({ error: "Failed to update company." });
+  }
+});
+router24.post("/companies/:companyId/admins", async (req, res) => {
+  try {
+    const companyId = parsePositiveIntId(req.params.companyId);
+    if (companyId === null) {
+      return res.status(400).json({ error: "Invalid company ID." });
+    }
+    const parsed = CreateCompanyAdminSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || "Invalid admin payload."
+      });
+    }
+    const company = await prisma.company.findUnique({
+      where: { id: companyId },
+      select: { id: true }
+    });
+    if (!company) {
+      return res.status(404).json({ error: "Company not found." });
+    }
+    const adminRole = await prisma.role.findFirst({
+      where: {
+        companyId,
+        isSuperAdmin: false,
+        canManageUsers: true,
+        isActive: true
+      },
+      orderBy: { rank: "asc" }
+    });
+    if (!adminRole) {
+      return res.status(400).json({
+        error: "No active Company Admin role found for this company."
+      });
+    }
+    const data = parsed.data;
+    if (!isValidEmail(data.email)) {
+      return res.status(400).json({ error: "Invalid email format." });
+    }
+    if (data.phone && !isValidPhone(data.phone)) {
+      return res.status(400).json({ error: "Invalid phone format." });
+    }
+    const pwCheck = validatePassword(data.password);
+    if (!pwCheck.isValid) {
+      return res.status(400).json({
+        error: pwCheck.errors[0] || "Password does not meet security requirements.",
+        details: pwCheck.errors
+      });
+    }
+    const normalizedEmail = normalizeEmail(data.email);
+    const normalizedPhone = data.phone ? normalizePhone(data.phone) : null;
+    const existingEmail = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: { id: true }
+    });
+    if (existingEmail) {
+      return res.status(409).json({ error: "A user with this email already exists." });
+    }
+    if (normalizedPhone) {
+      const existingPhone = await prisma.user.findUnique({
+        where: {
+          companyId_phone: {
+            companyId,
+            phone: normalizedPhone
+          }
+        },
+        select: { id: true }
+      });
+      if (existingPhone) {
+        return res.status(409).json({
+          error: "A user with this phone number already exists in this company."
+        });
+      }
+    }
+    const admin = await prisma.user.create({
+      data: {
+        companyId,
+        name: data.name,
+        email: normalizedEmail,
+        phone: normalizedPhone,
+        password: hashPassword(data.password),
+        role: adminRole.name,
+        roleId: adminRole.id,
+        isSignupCompleted: true
+      },
+      select: SANITIZED_USER_SELECT
+    });
+    return res.status(201).json({ admin });
+  } catch (error) {
+    if (error?.code === "P2002") {
+      return res.status(409).json({ error: "A user with this email or phone already exists." });
+    }
+    console.error("[SuperAdmin] Create company admin failed:", error);
+    return res.status(500).json({ error: "Failed to create company admin." });
+  }
+});
+var superAdmin_default = router24;
+
 // server/services/reminderService.ts
 init_prisma();
 var isProcessing = false;
@@ -14658,17 +16684,30 @@ async function processDueReminders() {
       where: {
         remindAt: { lte: now },
         triggeredAt: null,
-        user: { deletedAt: null }
+        user: {
+          deletedAt: null,
+          company: { status: "ACTIVE" }
+        }
       },
       take: 20,
       orderBy: { remindAt: "asc" },
       include: {
         user: {
-          select: { id: true, name: true, email: true }
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            deletedAt: true,
+            companyId: true,
+            company: { select: { status: true } }
+          }
         }
       }
     });
     for (const r of dueReminders) {
+      if (!r.user || r.user.deletedAt !== null || r.user.company?.status !== "ACTIVE") {
+        continue;
+      }
       const claimed = await prisma.reminder.updateMany({
         where: { id: r.id, triggeredAt: null },
         data: { triggeredAt: /* @__PURE__ */ new Date() }
@@ -14710,8 +16749,8 @@ async function processDueReminders() {
 
 // server.ts
 if (!process.env.DATABASE_URL || !process.env.APP_URL) {
-  dotenv2.config({ path: path5.join(process.cwd(), "backend", ".env") });
-  dotenv2.config({ path: path5.join(process.cwd(), ".env") });
+  dotenv2.config({ path: path6.join(process.cwd(), "backend", ".env") });
+  dotenv2.config({ path: path6.join(process.cwd(), ".env") });
 }
 dotenv2.config();
 var app = express();
@@ -14790,34 +16829,16 @@ app.get("/api/health", (req, res) => {
 });
 app.use(authenticate);
 app.use("/api/auth", auth_default);
-app.use("/api/projects", projects_default);
-app.use("/api", phases_default);
-app.use("/api/tasks", tasks_default);
-app.post("/api/quality-checks/:id/toggle", (req, res, next) => {
-  req.url = `/quality-checks/${req.params.id}/toggle`;
-  tasks_default(req, res, next);
-});
-app.use("/api/issues", issues_default);
-app.use("/api/risks", risks_default);
-app.use("/api/milestones", milestones_default);
-app.use("/api/alerts", alerts_default);
-app.use("/api/workload", workload_default);
-app.use("/api/calendar", calendar_default);
-app.use("/api/users", users_default);
-app.use("/api/roles", roles_default);
-app.use("/api/permissions", permissions_default);
-app.use("/api/notifications", notifications_default);
-app.use("/api", chat_default);
-app.use("/api/approvals", approvals_default);
-app.use("/api/projects", baselines_default);
-app.use("/api/projects", changelog_default);
-app.use("/api/projects", budget_default);
-app.use("/api/portfolio", portfolio_default);
-app.use("/api", documents_default);
-app.use("/api/leave", leave_default);
+app.use("/api/super-admin", superAdmin_default);
 app.post("/api/internal/process-reminders", async (req, res) => {
   const secret = process.env.CRON_SECRET;
-  if (!secret || req.headers.authorization !== `Bearer ${secret}`) {
+  const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+  const expectedHeader = secret ? `Bearer ${secret}` : "";
+  const isAuthorized = Boolean(secret) && authHeader.length > 0 && crypto4.timingSafeEqual(
+    crypto4.createHash("sha256").update(authHeader).digest(),
+    crypto4.createHash("sha256").update(expectedHeader).digest()
+  );
+  if (!isAuthorized) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   try {
@@ -14828,12 +16849,38 @@ app.post("/api/internal/process-reminders", async (req, res) => {
     return res.status(500).json({ error: "Failed to process reminders" });
   }
 });
+app.use("/api/projects", requireTenantContext, projects_default);
+app.use("/api", requireTenantContext, phases_default);
+app.use("/api/tasks", requireTenantContext, tasks_default);
+app.post("/api/quality-checks/:id/toggle", requireTenantContext, (req, res, next) => {
+  req.url = `/quality-checks/${req.params.id}/toggle`;
+  tasks_default(req, res, next);
+});
+app.use("/api/issues", requireTenantContext, issues_default);
+app.use("/api/risks", requireTenantContext, risks_default);
+app.use("/api/milestones", requireTenantContext, milestones_default);
+app.use("/api/alerts", requireTenantContext, alerts_default);
+app.use("/api/workload", requireTenantContext, workload_default);
+app.use("/api/calendar", requireTenantContext, calendar_default);
+app.use("/api/users", requireTenantContext, users_default);
+app.use("/api/roles", requireTenantContext, roles_default);
+app.use("/api/permissions", requireTenantContext, permissions_default);
+app.use("/api/notifications", requireTenantContext, notifications_default);
+app.use("/api", requireTenantContext, chat_default);
+app.use("/api/approvals", requireTenantContext, approvals_default);
+app.use("/api/projects", requireTenantContext, baselines_default);
+app.use("/api/projects", requireTenantContext, changelog_default);
+app.use("/api/projects", requireTenantContext, budget_default);
+app.use("/api/portfolio", requireTenantContext, portfolio_default);
+app.use("/api", requireTenantContext, documents_default);
+app.use("/api/leave", requireTenantContext, leave_default);
+app.use("/api/employee-corner", requireTenantContext, employeeCorner_default);
 app.use((err, _req, res, _next) => {
   console.error("[Server Error]:", err);
   if (err?.message === "Not allowed by CORS") {
     return res.status(403).json({ error: "Forbidden: Origin not allowed by CORS policy." });
   }
-  if (err instanceof multer5.MulterError) {
+  if (err instanceof multer6.MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
       return res.status(413).json({ error: "Uploaded file exceeds the maximum allowed size limit." });
     }
