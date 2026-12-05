@@ -1172,6 +1172,192 @@ router.post("/reset-password", otpResetLimiter, async (req: AuthRequest, res: Re
   }
 });
 
+// POST /api/auth/change-password/send-otp — Send 6-digit email OTP to authenticated user before password change
+router.post("/change-password/send-otp", requireAuth, otpResetLimiter, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Authentication required." });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+    });
+
+    if (!user || (user as any).deletedAt !== null) {
+      return res.status(404).json({ error: "Account not found." });
+    }
+
+    const cooldownKey = `pw-change:${user.id}`;
+    const cooldown = checkInMemoryOtpCooldown(cooldownKey);
+    if (!cooldown.allowed) {
+      return res.status(429).json({
+        error: `Please wait ${cooldown.remainingSeconds} seconds before requesting another verification code.`,
+        remainingSeconds: cooldown.remainingSeconds,
+      });
+    }
+
+    const code = generateOtp();
+    const { serialized, expiry } = createVerificationChallenge({
+      code,
+      userId: user.id,
+      purpose: "PASSWORD_RESET",
+    });
+
+    await (prisma.user as any).update({
+      where: { id: user.id },
+      data: {
+        resetToken: serialized,
+        resetTokenExpiry: expiry,
+      },
+    });
+
+    try {
+      await sendPasswordResetOtpEmail({
+        to: user.email,
+        name: user.name,
+        otp: code,
+      });
+    } catch (deliveryError: any) {
+      console.error("Change password OTP email delivery error:", deliveryError);
+      await (prisma.user as any).update({
+        where: { id: user.id },
+        data: {
+          resetToken: null,
+          resetTokenExpiry: null,
+        },
+      });
+      return res.status(502).json({
+        error: "Failed to deliver verification email. Please check your email configuration and try again.",
+      });
+    }
+
+    recordInMemoryOtpCooldown(cooldownKey);
+
+    return res.json({
+      success: true,
+      message: "A 6-digit verification code has been sent to your email.",
+    });
+  } catch (error: any) {
+    console.error("Change password send-otp error:", error);
+    return res.status(500).json({ error: "Failed to send verification code." });
+  }
+});
+
+// POST /api/auth/change-password — Verify 6-digit email OTP and update authenticated user's password
+router.post("/change-password", requireAuth, otpResetLimiter, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Authentication required." });
+    }
+
+    const { code, newPassword, confirmPassword } = req.body || {};
+
+    if (!code || typeof code !== "string" || !/^\d{6}$/.test(code.trim())) {
+      return res.status(400).json({ error: "Please enter a valid 6-digit verification code." });
+    }
+
+    if (!newPassword || typeof newPassword !== "string") {
+      return res.status(400).json({ error: "New password is required." });
+    }
+
+    if (confirmPassword !== undefined && confirmPassword !== newPassword) {
+      return res.status(400).json({
+        error: "Passwords do not match. Please ensure both fields are identical.",
+      });
+    }
+
+    const passwordValidation = validatePassword(newPassword);
+    if (!passwordValidation.isValid) {
+      return res.status(400).json({
+        error: passwordValidation.errors[0] || "Password does not meet the security requirements.",
+        errors: passwordValidation.errors,
+      });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+    });
+
+    if (!user || (user as any).deletedAt !== null) {
+      return res.status(404).json({ error: "Account not found." });
+    }
+
+    const storedToken = (user as any).resetToken;
+    const tokenExpiry = (user as any).resetTokenExpiry;
+
+    if (!storedToken) {
+      return res.status(400).json({ error: "No active verification code found. Please request a new code." });
+    }
+
+    if (tokenExpiry && new Date() > new Date(tokenExpiry)) {
+      return res.status(400).json({ error: "Verification code has expired. Please request a new code." });
+    }
+
+    const challenge = parseVerificationChallenge(storedToken);
+    const codeHashToCheck = challenge ? challenge.codeHash : storedToken;
+
+    if (challenge && challenge.attempts >= MAX_VERIFICATION_ATTEMPTS) {
+      await (prisma.user as any).update({
+        where: { id: user.id },
+        data: {
+          resetToken: null,
+          resetTokenExpiry: null,
+        },
+      });
+      return res.status(429).json({
+        error: "Too many invalid attempts. Please request a new verification code.",
+      });
+    }
+
+    const isValidToken = verifyOtp(
+      code.trim(),
+      codeHashToCheck,
+      user.id,
+      "PASSWORD_RESET"
+    );
+
+    if (!isValidToken) {
+      if (challenge) {
+        const { serialized, isLocked } = recordFailedAttempt(challenge);
+        await (prisma.user as any).update({
+          where: { id: user.id },
+          data: {
+            resetToken: isLocked ? null : serialized,
+            resetTokenExpiry: isLocked ? null : tokenExpiry,
+          },
+        });
+        if (isLocked) {
+          return res.status(429).json({
+            error: "Too many invalid attempts. Please request a new verification code.",
+          });
+        }
+      }
+      return res.status(400).json({ error: "Invalid verification code. Please check and try again." });
+    }
+
+    const passwordHash = hashPassword(newPassword);
+
+    await (prisma.user as any).update({
+      where: { id: user.id },
+      data: {
+        password: passwordHash,
+        resetToken: null,
+        resetTokenExpiry: null,
+      },
+    });
+
+    return res.json({
+      success: true,
+      message: "Your password has been updated successfully.",
+    });
+  } catch (error: any) {
+    console.error("Change password error:", error);
+    return res.status(500).json({ error: "Failed to update password." });
+  }
+});
+
 // POST /api/auth/logout — Destroy session and clear cookie
 router.post("/logout", (req: AuthRequest, res: Response) => {
   clearSessionCookies(res);
