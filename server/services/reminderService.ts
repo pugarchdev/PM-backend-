@@ -23,18 +23,31 @@ export async function processDueReminders(): Promise<{ processed: number; emails
       where: {
         remindAt: { lte: now },
         triggeredAt: null,
-        user: { deletedAt: null },
+        user: {
+          deletedAt: null,
+          company: { status: 'ACTIVE' },
+        },
       },
       take: 20,
       orderBy: { remindAt: 'asc' },
       include: {
         user: {
-          select: { id: true, name: true, email: true },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            deletedAt: true,
+            companyId: true,
+            company: { select: { status: true } },
+          },
         },
       },
     });
 
     for (const r of dueReminders) {
+      if (!r.user || r.user.deletedAt !== null || r.user.company?.status !== 'ACTIVE') {
+        continue;
+      }
       // Atomic claim prevents duplicate emails across concurrent pollers / cron ticks
       const claimed = await prisma.reminder.updateMany({
         where: { id: r.id, triggeredAt: null },

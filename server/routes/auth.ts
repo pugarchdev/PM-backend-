@@ -3,8 +3,7 @@ import { prisma } from "../../lib/prisma.js";
 import {
   AuthRequest,
   requireAuth,
-  requireCEO,
-  requirePermission,
+  invalidateAuthUserCache,
   normalizeEmail,
   normalizePhone,
   isValidEmail,
@@ -14,11 +13,6 @@ import {
   verifyPassword,
   parseIdentifier,
 } from "../auth.js";
-import {
-  canManageTargetRank,
-  isUnrestrictedUser,
-  addUserToAllExistingProjects,
-} from "../services/permissionService.js";
 import {
   generateOtp,
   getOtpExpiration,
@@ -36,8 +30,6 @@ import {
 import {
   sendVerificationOtpEmail,
   sendPasswordResetOtpEmail,
-  sendPreRegistrationEmail,
-  resolvePortalUrl,
 } from "../services/emailService.js";
 import {
   LEGACY_SESSION_COOKIE_NAME,
@@ -107,25 +99,31 @@ router.get("/me", async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: "Not authenticated" });
     }
 
-    // Only return active users who have completed signup in the directory
-    const allUsers = await (prisma.user as any).findMany({
-      where: {
-        isSignupCompleted: true,
-        deletedAt: null,
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        department: true,
-        avatarUrl: true,
-      },
-      orderBy: { name: "asc" },
-    });
+    // Only return active users in the same company who have completed signup
+    const allUsers = req.user.companyId
+      ? await (prisma.user as any).findMany({
+          where: {
+            companyId: req.user.companyId,
+            isSignupCompleted: true,
+            deletedAt: null,
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            department: true,
+            avatarUrl: true,
+          },
+          orderBy: { name: "asc" },
+        })
+      : [];
 
     res.json({
       currentUser: req.user,
+      isSuperAdmin: req.user.isSuperAdmin,
+      companyId: req.user.companyId,
+      company: req.user.company,
       directory: allUsers,
     });
   } catch (error: any) {
@@ -143,25 +141,39 @@ router.post("/login", authLoginLimiter, async (req: AuthRequest, res: Response) 
       return res.status(401).json({ error: "Invalid credentials." });
     }
 
-    let user = null;
+    let user: any = null;
 
     if (identifier && typeof identifier === "string") {
       const parsed = parseIdentifier(identifier);
       if (parsed.type === "email") {
-        user = await prisma.user.findUnique({ where: { email: parsed.value } });
-      } else {
-        user = await (prisma.user as any).findUnique({
-          where: { phone: parsed.value },
+        user = await prisma.user.findUnique({
+          where: { email: parsed.value },
+          include: { roleDefinition: true, company: true },
         });
+      } else {
+        const candidates = await prisma.user.findMany({
+          where: { phone: parsed.value, deletedAt: null },
+          include: { roleDefinition: true, company: true },
+        });
+        user =
+          candidates.find((c) => typeof c.password === "string" && verifyPassword(password, c.password)) ||
+          candidates[0] ||
+          null;
       }
     } else if (email && typeof email === "string") {
       user = await prisma.user.findUnique({
         where: { email: normalizeEmail(email) },
+        include: { roleDefinition: true, company: true },
       });
     } else if (phone && typeof phone === "string") {
-      user = await (prisma.user as any).findUnique({
-        where: { phone: normalizePhone(phone) },
+      const candidates = await prisma.user.findMany({
+        where: { phone: normalizePhone(phone), deletedAt: null },
+        include: { roleDefinition: true, company: true },
       });
+      user =
+        candidates.find((c) => typeof c.password === "string" && verifyPassword(password, c.password)) ||
+        candidates[0] ||
+        null;
     }
 
     const storedHash = user ? (user as any).password : null;
@@ -183,6 +195,28 @@ router.post("/login", authLoginLimiter, async (req: AuthRequest, res: Response) 
       });
     }
 
+    const isSuperAdmin = Boolean(user.roleDefinition?.isSuperAdmin);
+    if (!isSuperAdmin && (!user.companyId || !user.company)) {
+      return res.status(403).json({
+        error: "Account is not linked to an active company.",
+      });
+    }
+    if (!isSuperAdmin && user.company.status !== "ACTIVE") {
+      return res.status(403).json({
+        error: "Your company account is suspended. Contact platform support.",
+      });
+    }
+
+    const companyPayload = user.company
+      ? {
+          id: user.company.id,
+          name: user.company.name,
+          slug: user.company.slug,
+          status: user.company.status,
+          logoUrl: user.company.logoUrl ?? null,
+        }
+      : null;
+
     const token = signSessionToken(user.id);
     setSessionCookie(res, token);
 
@@ -193,9 +227,12 @@ router.post("/login", authLoginLimiter, async (req: AuthRequest, res: Response) 
         name: user.name,
         email: user.email,
         phone: (user as any).phone,
-        role: user.role,
+        role: user.roleDefinition?.name || user.role,
         department: user.department,
         avatarUrl: user.avatarUrl,
+        isSuperAdmin,
+        companyId: user.companyId ?? null,
+        company: companyPayload,
       },
     });
   } catch (error: any) {
@@ -251,54 +288,62 @@ async function resolvePreRegisteredCandidate(reqBody: any) {
     };
   }
 
-  let user = null;
+  let user: any = null;
   if (candidateEmail) {
     user = await prisma.user.findUnique({
       where: { email: candidateEmail },
+      include: { company: true, roleDefinition: true },
     });
   } else if (candidatePhone) {
-    user = await (prisma.user as any).findUnique({
-      where: { phone: candidatePhone },
+    const matches = await prisma.user.findMany({
+      where: { phone: candidatePhone, deletedAt: null },
+      include: { company: true, roleDefinition: true },
     });
+    if (matches.length > 1) {
+      return {
+        errorStatus: 400,
+        errorMessage:
+          "Multiple accounts match this phone number. Please use your work email address instead.",
+        user: null,
+      };
+    }
+    user = matches[0] || null;
   }
 
-  if (!user) {
-    return {
-      errorStatus: 403,
-      errorMessage:
-        "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account.",
-      user: null,
-    };
-  }
+  const uniformUnavailableMsg =
+    "Registration is not available for the provided details. Please contact your company administrator or sign in if you already have an account.";
 
-  if ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined) {
+  if (!user || (user.deletedAt !== null && user.deletedAt !== undefined)) {
     return {
       errorStatus: 403,
-      errorMessage:
-        "This account has been deactivated. Contact your administrator.",
+      errorMessage: uniformUnavailableMsg,
       user: null,
     };
   }
 
   if (candidatePhone) {
-    const prePhone = (user as any).phone
-      ? normalizePhone((user as any).phone)
-      : null;
+    const prePhone = user.phone ? normalizePhone(user.phone) : null;
     if (prePhone && !isMatchingPhone(prePhone, candidatePhone)) {
       return {
         errorStatus: 403,
-        errorMessage:
-          "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account.",
+        errorMessage: uniformUnavailableMsg,
         user: null,
       };
     }
   }
 
-  if ((user as any).isSignupCompleted) {
+  if (!user.roleDefinition?.isSuperAdmin && user.company?.status !== "ACTIVE") {
     return {
-      errorStatus: 400,
-      errorMessage:
-        "An account with this email address has already completed registration. Please sign in instead.",
+      errorStatus: 403,
+      errorMessage: uniformUnavailableMsg,
+      user: null,
+    };
+  }
+
+  if (user.isSignupCompleted) {
+    return {
+      errorStatus: 403,
+      errorMessage: uniformUnavailableMsg,
       user: null,
     };
   }
@@ -664,40 +709,38 @@ const handleRegister = async (req: AuthRequest, res: Response) => {
 
     const preRegisteredUser = await prisma.user.findUnique({
       where: { email: cleanEmail },
+      include: { company: true, roleDefinition: true },
     });
 
-    if (!preRegisteredUser) {
-      return res.status(403).json({
-        error:
-          "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account.",
-      });
+    const uniformRegisterMsg =
+      "Registration is not available for the provided details. Please contact your company administrator or sign in if you already have an account.";
+
+    if (
+      !preRegisteredUser ||
+      (preRegisteredUser.deletedAt !== null &&
+        preRegisteredUser.deletedAt !== undefined)
+    ) {
+      return res.status(403).json({ error: uniformRegisterMsg });
+    }
+
+    const prePhone = preRegisteredUser.phone
+      ? normalizePhone(preRegisteredUser.phone)
+      : null;
+    if (!prePhone || !isMatchingPhone(prePhone, cleanPhone)) {
+      return res.status(403).json({ error: uniformRegisterMsg });
     }
 
     if (
-      (preRegisteredUser as any).deletedAt !== null &&
-      (preRegisteredUser as any).deletedAt !== undefined
+      !preRegisteredUser.roleDefinition?.isSuperAdmin &&
+      preRegisteredUser.company?.status !== "ACTIVE"
     ) {
       return res.status(403).json({
-        error:
-          "This account has been deactivated. Contact your administrator.",
+        error: "Your company account is suspended. Contact platform support.",
       });
     }
 
-    const prePhone = (preRegisteredUser as any).phone
-      ? normalizePhone((preRegisteredUser as any).phone)
-      : null;
-    if (!prePhone || !isMatchingPhone(prePhone, cleanPhone)) {
-      return res.status(403).json({
-        error:
-          "Your details have not been registered by HR/CEO. Please contact HR/CEO before creating your account.",
-      });
-    }
-
-    if ((preRegisteredUser as any).isSignupCompleted) {
-      return res.status(400).json({
-        error:
-          "An account with this email address has already completed registration. Please sign in instead.",
-      });
+    if (preRegisteredUser.isSignupCompleted) {
+      return res.status(403).json({ error: uniformRegisterMsg });
     }
 
     const challenge = parseVerificationChallenge(
@@ -890,21 +933,33 @@ router.post("/forgot-password", otpResetLimiter, async (req: AuthRequest, res: R
       });
     }
 
-    let user = null;
+    let user: any = null;
 
     if (parsed.type === "email") {
-      user = await prisma.user.findUnique({ where: { email: parsed.value } });
-    } else {
-      user = await (prisma.user as any).findUnique({
-        where: { phone: parsed.value },
+      user = await prisma.user.findUnique({
+        where: { email: parsed.value },
+        include: { company: true, roleDefinition: true },
       });
+    } else {
+      const matches = await prisma.user.findMany({
+        where: { phone: parsed.value, deletedAt: null },
+        include: { company: true, roleDefinition: true },
+      });
+      if (matches.length > 1) {
+        return res.status(400).json({
+          error:
+            "Multiple accounts match this phone number. Please use your email address instead.",
+        });
+      }
+      user = matches[0] || null;
     }
 
-    // Prevent account enumeration: return uniform success message if account not found, deleted, or incomplete
+    // Prevent account enumeration: return uniform success message if account not found, deleted, suspended, or incomplete
     if (
       !user ||
-      !(user as any).isSignupCompleted ||
-      ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined)
+      !user.isSignupCompleted ||
+      (user.deletedAt !== null && user.deletedAt !== undefined) ||
+      (!user.roleDefinition?.isSuperAdmin && user.company?.status !== "ACTIVE")
     ) {
       recordInMemoryOtpCooldown(cooldownKey);
       return res.json({
@@ -1002,19 +1057,31 @@ router.post("/reset-password", otpResetLimiter, async (req: AuthRequest, res: Re
     }
 
     const parsed = parseIdentifier(identifier);
-    let user = null;
+    let user: any = null;
 
     if (parsed.type === "email") {
-      user = await prisma.user.findUnique({ where: { email: parsed.value } });
-    } else {
-      user = await (prisma.user as any).findUnique({
-        where: { phone: parsed.value },
+      user = await prisma.user.findUnique({
+        where: { email: parsed.value },
+        include: { company: true, roleDefinition: true },
       });
+    } else {
+      const matches = await prisma.user.findMany({
+        where: { phone: parsed.value, deletedAt: null },
+        include: { company: true, roleDefinition: true },
+      });
+      if (matches.length > 1) {
+        return res.status(400).json({
+          error:
+            "Multiple accounts match this phone number. Please use your email address instead.",
+        });
+      }
+      user = matches[0] || null;
     }
 
     if (
       !user ||
-      ((user as any).deletedAt !== null && (user as any).deletedAt !== undefined)
+      (user.deletedAt !== null && user.deletedAt !== undefined) ||
+      (!user.roleDefinition?.isSuperAdmin && user.company?.status !== "ACTIVE")
     ) {
       return res
         .status(400)
@@ -1103,167 +1170,6 @@ router.post("/reset-password", otpResetLimiter, async (req: AuthRequest, res: Re
     res.status(500).json({ error: "Failed to reset password" });
   }
 });
-
-// POST /api/auth/pre-register — Pre-registers a new user (restricted to users with 'add_user' permission)
-router.post(
-  "/pre-register",
-  requireAuth,
-  requirePermission("add_user"),
-  async (req: AuthRequest, res: Response) => {
-    try {
-      const {
-        name,
-        email,
-        phone,
-        role,
-        roleId,
-        managerId,
-        department,
-        portalUrl: clientPortalUrl,
-      } = req.body;
-
-      if (!name || typeof name !== "string" || name.trim().length < 2) {
-        return res
-          .status(400)
-          .json({ error: "Full name is required (minimum 2 characters)." });
-      }
-
-      if (!email || typeof email !== "string" || !isValidEmail(email)) {
-        return res
-          .status(400)
-          .json({ error: "A valid email address is required." });
-      }
-
-      if (!phone || typeof phone !== "string" || !isValidPhone(phone)) {
-        return res
-          .status(400)
-          .json({ error: "A valid phone number is required (7–15 digits)." });
-      }
-
-      const cleanEmail = normalizeEmail(email);
-      const cleanPhone = phone.replace(/\D/g, "");
-
-      // Check email uniqueness
-      const existingEmail = await prisma.user.findUnique({
-        where: { email: cleanEmail },
-      });
-      if (existingEmail) {
-        return res
-          .status(400)
-          .json({
-            error: "An account with this email address already exists.",
-          });
-      }
-
-      // Check phone uniqueness
-      const existingPhone = await (prisma.user as any).findUnique({
-        where: { phone: cleanPhone },
-      });
-      if (existingPhone) {
-        return res
-          .status(400)
-          .json({ error: "An account with this phone number already exists." });
-      }
-
-      let targetRole = null;
-      if (roleId) {
-        targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
-      } else if (role) {
-        targetRole = await prisma.role.findFirst({ where: { name: String(role) } });
-      }
-
-      if (!targetRole || !targetRole.isActive) {
-        return res
-          .status(400)
-          .json({ error: "Selected role is invalid or inactive." });
-      }
-
-      // Enforce hierarchy rank check
-      if (
-        !canManageTargetRank(req.user!, targetRole.rank) ||
-        (!isUnrestrictedUser(req.user) && targetRole.bypassPermissions)
-      ) {
-        return res
-          .status(403)
-          .json({
-            error: "Cannot assign a role at or above your hierarchy level",
-          });
-      }
-
-      const finalRoleId = targetRole.id;
-      const assignedRole = targetRole.name;
-
-      if (managerId) {
-        const manager = await prisma.user.findUnique({
-          where: { id: managerId },
-        });
-        if (!manager) {
-          return res
-            .status(400)
-            .json({ error: "Specified manager not found." });
-        }
-      }
-
-      const preRegistered = await prisma.user.create({
-        data: {
-          name: name.trim(),
-          email: cleanEmail,
-          phone: cleanPhone,
-          role: assignedRole,
-          roleId: finalRoleId,
-          managerId: managerId || null,
-          department: department ? String(department).trim() : "Operations",
-          avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name.trim())}`,
-          isSignupCompleted: false,
-        },
-        include: {
-          roleDefinition: true,
-          manager: { select: { id: true, name: true, role: true } },
-        },
-      });
-
-      if (targetRole.autoAddToProjects === true) {
-        await addUserToAllExistingProjects(preRegistered.id);
-      }
-
-      // Send email with portal link and pre-registered account details
-      try {
-        const portalUrl = resolvePortalUrl(req, clientPortalUrl);
-        await sendPreRegistrationEmail({
-          to: preRegistered.email,
-          name: preRegistered.name,
-          phone: (preRegistered as any).phone,
-          role: preRegistered.role,
-          department: preRegistered.department,
-          portalUrl,
-        });
-      } catch (emailErr: any) {
-        console.error(
-          "[PreRegister] Failed to send activation invitation email:",
-          emailErr.message || emailErr,
-        );
-      }
-
-      res.status(201).json({
-        message:
-          "User successfully pre-registered. They can now complete account creation using their email and phone.",
-        user: {
-          id: preRegistered.id,
-          name: preRegistered.name,
-          email: preRegistered.email,
-          phone: (preRegistered as any).phone,
-          role: preRegistered.role,
-          department: preRegistered.department,
-          isSignupCompleted: false,
-          createdAt: preRegistered.createdAt,
-        },
-      });
-    } catch (error: any) {
-      console.error("Pre-registration error:", error);
-      res.status(500).json({ error: "Failed to pre-register user" });
-    }
-  },
-);
 
 // POST /api/auth/logout — Destroy session and clear cookie
 router.post("/logout", (req: AuthRequest, res: Response) => {
@@ -1552,6 +1458,8 @@ router.patch(
           updatedAt: true,
         },
       });
+
+      invalidateAuthUserCache(userId);
 
       res.json({
         message: "Profile updated successfully.",

@@ -9,6 +9,14 @@ import {
 } from './services/permissionService.js';
 import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
 
+export interface AuthenticatedCompany {
+  id: number;
+  name: string;
+  slug: string;
+  status: string;
+  logoUrl: string | null;
+}
+
 export interface AuthenticatedUser {
   id: string;
   name: string;
@@ -17,10 +25,13 @@ export interface AuthenticatedUser {
   role: string;
   roleId?: string | null;
   roleRank: number;
+  isSuperAdmin: boolean;
   isExecutive: boolean;
   canManageUsers: boolean;
   bypassPermissions: boolean;
   permissions: string[];
+  companyId: number | null;
+  company: AuthenticatedCompany | null;
   managerId?: string | null;
   department: string | null;
   avatarUrl: string | null;
@@ -180,11 +191,46 @@ export function clearAuthCache(userId?: string): void {
   }
 }
 
-export function invalidateUserAuthCache(userId: string): void {
+export function invalidateUserAuthCache(userId?: string): void {
   clearAuthCache(userId);
 }
 export const invalidateAuthUserCache = invalidateUserAuthCache;
 registerAuthCacheInvalidator(invalidateUserAuthCache);
+
+export function invalidateAuthCacheForCompany(companyId: number): void {
+  if (!companyId) return;
+  for (const [userId, entry] of authUserCache.entries()) {
+    if (entry.user.companyId === companyId) {
+      authUserCache.delete(userId);
+    }
+  }
+}
+
+const AUTH_EXEMPT_PATHS = new Set(['/api/auth/login', '/api/auth/logout', '/api/health', '/']);
+
+function checkCompanyAccess(
+  req: AuthRequest,
+  res: Response,
+  authUser: AuthenticatedUser
+): boolean {
+  if (AUTH_EXEMPT_PATHS.has(req.path)) {
+    return true;
+  }
+  if (authUser.isSuperAdmin) {
+    return true;
+  }
+  if (!authUser.companyId || !authUser.company) {
+    res.status(403).json({ error: 'Account is not linked to an active company.' });
+    return false;
+  }
+  if (authUser.company.status !== 'ACTIVE') {
+    res.status(403).json({
+      error: 'Your company account is suspended. Contact platform support.',
+    });
+    return false;
+  }
+  return true;
+}
 
 /**
  * Server-side RBAC & Authentication Middleware
@@ -213,13 +259,16 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
     const now = Date.now();
     const cached = authUserCache.get(userId);
     if (cached && cached.expiresAt > now) {
+      if (!checkCompanyAccess(req, res, cached.user)) {
+        return;
+      }
       req.user = cached.user;
       return next();
     }
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      include: { roleDefinition: true },
+      include: { roleDefinition: true, company: true },
     });
 
     if (user) {
@@ -229,12 +278,26 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
         return next();
       }
       const roleDef = user.roleDefinition;
+      const isSuperAdmin = Boolean(roleDef?.isSuperAdmin);
       const roleName = roleDef?.name || user.role;
-      const roleRank = roleDef?.rank ?? (user.role === 'CEO' ? 1 : user.role === 'CTO' || user.role === 'ProjectOwner' ? 2 : user.role === 'Intern' ? 4 : 3);
-      const isExecutive = roleDef?.isExecutive ?? (user.role === 'CEO');
-      const canManageUsers = roleDef?.canManageUsers ?? (user.role === 'CEO');
+      const roleRank =
+        roleDef?.rank ??
+        (isSuperAdmin ? 0 : 3);
+      const isExecutive = roleDef?.isExecutive ?? false;
+      const canManageUsers = roleDef?.canManageUsers ?? false;
       const bypassPermissions = roleDef?.bypassPermissions ?? false;
-      const permissions = bypassPermissions ? [] : await getUserPermissionKeys(user.id);
+      const permissions =
+        isSuperAdmin || bypassPermissions ? [] : await getUserPermissionKeys(user.id);
+
+      const company: AuthenticatedCompany | null = user.company
+        ? {
+            id: user.company.id,
+            name: user.company.name,
+            slug: user.company.slug,
+            status: user.company.status,
+            logoUrl: user.company.logoUrl ?? null,
+          }
+        : null;
 
       const authUser: AuthenticatedUser = {
         id: user.id,
@@ -244,10 +307,13 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
         role: roleName,
         roleId: user.roleId || roleDef?.id || null,
         roleRank,
+        isSuperAdmin,
         isExecutive,
         canManageUsers,
         bypassPermissions,
         permissions,
+        companyId: user.companyId ?? null,
+        company,
         managerId: user.managerId || null,
         department: user.department,
         avatarUrl: user.avatarUrl,
@@ -255,6 +321,10 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
         createdAt: user.createdAt,
         updatedAt: user.updatedAt,
       };
+
+      if (!checkCompanyAccess(req, res, authUser)) {
+        return;
+      }
 
       authUserCache.set(user.id, { user: authUser, expiresAt: Date.now() + 30_000 });
       req.user = authUser;
@@ -287,8 +357,8 @@ export function requireCTOOrCEO(req: AuthRequest, res: Response, next: NextFunct
     return res.status(401).json({ error: 'Unauthorized: Authentication required.' });
   }
 
-  // Hierarchy check: Executive or role rank <= 2 (or legacy role names for full compatibility)
-  if (!req.user.isExecutive && req.user.roleRank > 2 && req.user.role !== 'CEO' && req.user.role !== 'CTO' && req.user.role !== 'ProjectOwner') {
+  // Hierarchy check: Executive or role rank <= 2
+  if (!req.user.isExecutive && !req.user.bypassPermissions && req.user.roleRank > 2) {
     return res.status(403).json({
       error: 'Forbidden: This action requires manager or executive hierarchy authorization.',
     });
@@ -309,7 +379,7 @@ export function requireExecutive(req: AuthRequest, res: Response, next: NextFunc
   }
 
   // Hierarchy check: Executive capability or Rank 1
-  if (!req.user.isExecutive && req.user.roleRank !== 1 && req.user.role !== 'CEO') {
+  if (!req.user.isExecutive && !req.user.bypassPermissions && req.user.roleRank !== 1) {
     return res.status(403).json({
       error: 'Forbidden: This action requires executive administrative authority.',
     });
@@ -329,7 +399,7 @@ export function requireCanManageUsers(req: AuthRequest, res: Response, next: Nex
     return res.status(401).json({ error: 'Unauthorized: Authentication required.' });
   }
 
-  if (!req.user.canManageUsers && !req.user.isExecutive && req.user.role !== 'CEO') {
+  if (!req.user.canManageUsers && !req.user.isExecutive && !req.user.bypassPermissions) {
     return res.status(403).json({
       error: 'Forbidden: You do not have permission to manage users or organizational roles.',
     });

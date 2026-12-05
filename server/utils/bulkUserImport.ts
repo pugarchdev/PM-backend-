@@ -223,25 +223,31 @@ export async function parseAndValidateBulkUsers(
     new Set(parsedRows.map((r) => r.normalizedManagerEmail).filter((e) => e && isValidEmail(e)))
   );
 
+  const companyId = actor?.companyId;
+  if (!companyId) {
+    throw new BulkImportError(403, 'Tenant company context is required for bulk import.');
+  }
+
   const [existingUsers, activeRoles, managerUsers] = await Promise.all([
     candidateEmails.length > 0 || candidatePhones.length > 0
       ? prisma.user.findMany({
           where: {
             OR: [
               ...(candidateEmails.length > 0 ? [{ email: { in: candidateEmails } }] : []),
-              ...(candidatePhones.length > 0 ? [{ phone: { in: candidatePhones } }] : []),
+              ...(candidatePhones.length > 0 ? [{ companyId, phone: { in: candidatePhones } }] : []),
             ],
           },
           select: { id: true, email: true, phone: true, deletedAt: true },
         })
       : Promise.resolve([]),
     prisma.role.findMany({
-      where: { isActive: true },
+      where: { companyId, isSuperAdmin: false, isActive: true },
       orderBy: { rank: 'asc' },
     }),
     candidateManagerEmails.length > 0
       ? prisma.user.findMany({
           where: {
+            companyId,
             email: { in: candidateManagerEmails },
             deletedAt: null,
           },

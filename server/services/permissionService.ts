@@ -68,11 +68,15 @@ export async function ensureCanonicalPermissions(): Promise<void> {
   if (canonicalPermissionsSynced) return;
   try {
     for (const perm of CANONICAL_PERMISSIONS) {
-      await prisma.configuration.upsert({
-        where: { key: perm.key },
-        update: {},
-        create: { key: perm.key, name: perm.name },
+      const existing = await prisma.configuration.findFirst({
+        where: { companyId: null, key: perm.key },
+        select: { id: true },
       });
+      if (!existing) {
+        await prisma.configuration.create({
+          data: { companyId: null, key: perm.key, name: perm.name },
+        });
+      }
     }
     canonicalPermissionsSynced = true;
   } catch (err) {
@@ -83,9 +87,12 @@ export async function ensureCanonicalPermissions(): Promise<void> {
 /**
  * Retrieves all configuration rows ordered by creation date
  */
-export async function getConfigurations(): Promise<Array<{ id: string; name: string; key: string; createdAt: Date }>> {
+export async function getConfigurations(
+  companyId?: number
+): Promise<Array<{ id: string; name: string; key: string; createdAt: Date }>> {
   await ensureCanonicalPermissions();
   return prisma.configuration.findMany({
+    where: companyId ? { OR: [{ companyId: null }, { companyId }] } : { companyId: null },
     orderBy: { createdAt: 'asc' },
     select: {
       id: true,
@@ -97,14 +104,19 @@ export async function getConfigurations(): Promise<Array<{ id: string; name: str
 }
 
 /**
- * Creates a new configuration entry (restricted to unrestricted users)
+ * Creates a new company-scoped configuration entry (restricted to unrestricted users)
  */
 export async function createConfiguration(
   actor: any,
-  data: { name: string; key: string }
+  data: { name: string; key: string },
+  companyId: number
 ): Promise<{ id: string; name: string; key: string; createdAt: Date }> {
   if (!isUnrestrictedUser(actor)) {
     throw new PermissionServiceError(403, 'Restricted to top-level executive role');
+  }
+
+  if (!companyId) {
+    throw new PermissionServiceError(400, 'Company context is required');
   }
 
   const name = String(data?.name || '').trim();
@@ -121,8 +133,11 @@ export async function createConfiguration(
     );
   }
 
-  const existing = await prisma.configuration.findUnique({
-    where: { key: rawKey },
+  const existing = await prisma.configuration.findFirst({
+    where: {
+      key: rawKey,
+      OR: [{ companyId: null }, { companyId }],
+    },
   });
   if (existing) {
     throw new PermissionServiceError(409, 'Configuration key already exists');
@@ -130,6 +145,7 @@ export async function createConfiguration(
 
   const created = await prisma.configuration.create({
     data: {
+      companyId,
       name,
       key: rawKey,
     },
@@ -156,6 +172,7 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
       select: { permissions: true },
     }),
     prisma.configuration.findMany({
+      where: { companyId: null },
       select: { key: true },
     }),
   ]);
@@ -237,7 +254,7 @@ export async function getTargetUserPermissions(
     where: { id: targetUserId },
     include: { roleDefinition: true },
   });
-  if (!targetUser) {
+  if (!targetUser || !actor?.companyId || targetUser.companyId !== actor.companyId || targetUser.deletedAt !== null) {
     throw new PermissionServiceError(404, 'Target user not found');
   }
 
@@ -253,6 +270,7 @@ export async function getTargetUserPermissions(
 
   const [configs, targetPermissionRow] = await Promise.all([
     prisma.configuration.findMany({
+      where: { companyId: null },
       orderBy: { createdAt: 'asc' },
       select: { key: true, name: true },
     }),
@@ -310,7 +328,7 @@ export async function updateUserPermissions(
     where: { id: targetUserId },
     include: { roleDefinition: true },
   });
-  if (!targetUser) {
+  if (!targetUser || !actor?.companyId || targetUser.companyId !== actor.companyId || targetUser.deletedAt !== null) {
     throw new PermissionServiceError(404, 'Target user not found');
   }
 
@@ -330,6 +348,7 @@ export async function updateUserPermissions(
 
   // Validate all keys exist in configuration
   const validConfigs = await prisma.configuration.findMany({
+    where: { companyId: null },
     select: { key: true },
   });
   const validKeySet = new Set(validConfigs.map((c) => c.key));
@@ -391,14 +410,29 @@ export async function updateUserPermissions(
  */
 export async function addAutoJoinRoleUsersToProject(
   tx: any,
-  projectId: string
+  projectId: string,
+  companyId?: number
 ): Promise<void> {
   if (!projectId) return;
 
+  let resolvedCompanyId = companyId;
+  if (!resolvedCompanyId) {
+    const project = await tx.project.findUnique({
+      where: { id: projectId },
+      select: { companyId: true },
+    });
+    resolvedCompanyId = project?.companyId;
+  }
+  if (!resolvedCompanyId) return;
+
   const users = await tx.user.findMany({
     where: {
+      companyId: resolvedCompanyId,
+      deletedAt: null,
       roleDefinition: {
         is: {
+          companyId: resolvedCompanyId,
+          isSuperAdmin: false,
           autoAddToProjects: true,
           isActive: true,
         },
@@ -420,13 +454,24 @@ export async function addAutoJoinRoleUsersToProject(
 }
 
 /**
- * Query all Project IDs and insert ProjectMembership rows with role 'Member'
+ * Query all Project IDs in the user's company and insert ProjectMembership rows with role 'Member'
  * for the specified user using skipDuplicates: true.
  */
-export async function addUserToAllExistingProjects(userId: string): Promise<void> {
+export async function addUserToAllExistingProjects(userId: string, companyId?: number): Promise<void> {
   if (!userId) return;
 
+  let resolvedCompanyId = companyId;
+  if (!resolvedCompanyId) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { companyId: true },
+    });
+    resolvedCompanyId = user?.companyId ?? undefined;
+  }
+  if (!resolvedCompanyId) return;
+
   const projects = await prisma.project.findMany({
+    where: { companyId: resolvedCompanyId },
     select: { id: true },
   });
 

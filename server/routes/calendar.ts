@@ -2,9 +2,11 @@ import { Router, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, AuthenticatedUser, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { emitToUser } from '../socket.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 import { getUserHierarchyContext, canManageCompanyCalendar } from '../services/authorizationService.js';
 import { processDueReminders } from '../services/reminderService.js';
@@ -44,14 +46,22 @@ const COMPANY_EVENT_COLORS: Record<string, string> = {
 };
 
 // Helper to fetch and aggregate personal calendar events + org holidays for a user within a date range
-export async function getCalendarEvents(user: AuthenticatedUser, startDate: Date, endDate: Date) {
+export async function getCalendarEvents(
+  user: AuthenticatedUser,
+  companyId: number,
+  startDate: Date,
+  endDate: Date
+) {
   const events: any[] = [];
+
+  const companyFilter = { companyId };
 
   // Fetch personal tasks, personal reminders, and org-wide holidays/events concurrently
   const [tasks, reminders, companyEvents] = await Promise.all([
     // 1. Personal Tasks (strictly assigned to authenticated user)
     prisma.task.findMany({
       where: {
+        ...companyFilter,
         assigneeId: user.id,
         OR: [
           { plannedStart: { lte: endDate }, plannedEnd: { gte: startDate } },
@@ -74,6 +84,7 @@ export async function getCalendarEvents(user: AuthenticatedUser, startDate: Date
     // 2. Personal Reminders (strictly owned by authenticated user)
     prisma.reminder.findMany({
       where: {
+        ...companyFilter,
         userId: user.id,
         isCompleted: false,
         OR: [
@@ -83,9 +94,10 @@ export async function getCalendarEvents(user: AuthenticatedUser, startDate: Date
       },
     }),
 
-    // 3. Organization Holidays / Company Events (visible to all authenticated users)
+    // 3. Organization Holidays / Company Events (visible to all authenticated users in company)
     prisma.companyCalendarEvent.findMany({
       where: {
+        ...companyFilter,
         startDate: { lte: endDate },
         OR: [
           { endDate: { gte: startDate } },
@@ -182,7 +194,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       endDate.setHours(23, 59, 59, 999);
     }
 
-    const events = await getCalendarEvents(user, startDate, endDate);
+    const events = await getCalendarEvents(user, req.tenantId!, startDate, endDate);
     res.json(events);
   } catch (error: any) {
     console.error('Calendar API error:', error);
@@ -231,6 +243,7 @@ router.get('/today', async (req: AuthRequest, res: Response) => {
     // Strict personal filter: ONLY active (not completed) tasks assigned to current user starting or ending today
     const tasks = await prisma.task.findMany({
       where: {
+        companyId: req.tenantId!,
         assigneeId: user.id,
         phase: {
           projectId: { in: visibleProjectIds },
@@ -296,6 +309,7 @@ router.get('/reminders/due', requireAuth, async (req: AuthRequest, res: Response
 
     const dueReminders = await prisma.reminder.findMany({
       where: {
+        companyId: req.tenantId!,
         userId: req.user!.id,
         dismissedAt: null,
         remindAt: {
@@ -339,6 +353,7 @@ router.post('/reminders', async (req: AuthRequest, res: Response) => {
 
     const reminder = await prisma.reminder.create({
       data: {
+        companyId: req.tenantId!,
         userId: user.id,
         title,
         description,
@@ -365,9 +380,9 @@ router.put('/reminders/:id', async (req: AuthRequest, res: Response) => {
     const { id } = req.params;
     const { title, description, reminderDate, remindAt, isCompleted } = req.body;
 
-    // Verify the reminder belongs to the user
+    // Verify the reminder belongs to the user in the same company
     const existingReminder = await prisma.reminder.findFirst({
-      where: { id, userId: user.id },
+      where: { id, companyId: req.tenantId!, userId: user.id },
     });
 
     if (!existingReminder) {
@@ -414,7 +429,9 @@ router.put('/reminders/:id', async (req: AuthRequest, res: Response) => {
 router.patch('/reminders/:id/dismiss', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const existing = await prisma.reminder.findUnique({ where: { id } });
+    const existing = await prisma.reminder.findFirst({
+      where: { id, companyId: req.tenantId! },
+    });
 
     if (!existing) {
       return res.status(404).json({ error: 'Reminder not found' });
@@ -452,9 +469,9 @@ router.delete('/reminders/:id', async (req: AuthRequest, res: Response) => {
 
     const { id } = req.params;
 
-    // Verify the reminder belongs to the user
+    // Verify the reminder belongs to the user in the same company
     const existingReminder = await prisma.reminder.findFirst({
-      where: { id, userId: user.id },
+      where: { id, companyId: req.tenantId!, userId: user.id },
     });
 
     if (!existingReminder) {
@@ -502,6 +519,7 @@ router.post('/company-events', requireAuth, async (req: AuthRequest, res: Respon
 
     const created = await prisma.companyCalendarEvent.create({
       data: {
+        companyId: req.tenantId!,
         title,
         description: description || null,
         startDate: startDt,
@@ -530,8 +548,8 @@ router.put('/company-events/:id', requireAuth, async (req: AuthRequest, res: Res
       });
     }
 
-    const existing = await prisma.companyCalendarEvent.findUnique({
-      where: { id: req.params.id },
+    const existing = await prisma.companyCalendarEvent.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
     if (!existing) {
       return res.status(404).json({ error: 'Company calendar event not found' });
@@ -585,8 +603,8 @@ router.delete('/company-events/:id', requireAuth, async (req: AuthRequest, res: 
       });
     }
 
-    const existing = await prisma.companyCalendarEvent.findUnique({
-      where: { id: req.params.id },
+    const existing = await prisma.companyCalendarEvent.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
     });
     if (!existing) {
       return res.status(404).json({ error: 'Company calendar event not found' });

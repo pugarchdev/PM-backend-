@@ -1,10 +1,12 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { RiskCreateSchema, RiskUpdateSchema } from '../../lib/validators.js';
 import { getUserHierarchyContext, canViewProject } from '../services/authorizationService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // Helper to check if risk is stale (>30 days without review update)
 function checkRiskStale(risk: any) {
@@ -28,7 +30,7 @@ router.get('/summary', async (req: AuthRequest, res: Response) => {
 
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, includeClosed } = req.query;
-    const where: any = {};
+    const where: any = { project: { companyId: req.tenantId! } };
 
     if (projectId && projectId !== 'ALL') {
       const pId = String(projectId);
@@ -106,7 +108,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       sortBy = 'severity',
       sortOrder = 'desc',
     } = req.query;
-    const where: any = {};
+    const where: any = { project: { companyId: req.tenantId! } };
 
     if (projectId && projectId !== 'ALL') {
       const pId = String(projectId);
@@ -217,15 +219,26 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: validation.error.issues[0]?.message || 'Invalid input' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: validation.data.projectId },
+    const companyId = req.tenantId!;
+    const project = await prisma.project.findFirst({
+      where: { id: validation.data.projectId, companyId },
     });
 
     if (!project) {
-      return res.status(400).json({ error: 'Project not found' });
+      return res.status(404).json({ error: 'Project not found' });
     }
 
-    if (user.role !== 'CEO') {
+    if (validation.data.taskId) {
+      const targetTask = await prisma.task.findFirst({
+        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        select: { id: true },
+      });
+      if (!targetTask) {
+        return res.status(400).json({ error: 'Selected task does not belong to this project.' });
+      }
+    }
+
+    if (!user.isExecutive) {
       const isOwner = project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: project.id, userId: user.id } },
@@ -255,12 +268,19 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       },
     });
 
-    // If High risk, generate CEO alert
+    // If High risk, generate Executive alert within same company
     if (risk.severity === 'High') {
-      const ceos = await prisma.user.findMany({ where: { role: 'CEO' } });
+      const ceos = await prisma.user.findMany({
+        where: {
+          companyId,
+          deletedAt: null,
+          roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false },
+        },
+      });
       for (const ceo of ceos) {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: ceo.id,
             projectId: project.id,
             title: 'HIGH RISK REGISTERED',
@@ -287,8 +307,8 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    const risk = await prisma.risk.findUnique({
-      where: { id: req.params.id },
+    const risk = await prisma.risk.findFirst({
+      where: { id: req.params.id, project: { companyId: req.tenantId! } },
       include: { project: true },
     });
 
@@ -296,7 +316,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: 'Risk not found' });
     }
 
-    if (user.role !== 'CEO') {
+    if (!user.isExecutive) {
       const isOwner = risk.project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: risk.projectId, userId: user.id } },
@@ -340,8 +360,8 @@ router.post('/:id/close', async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    const risk = await prisma.risk.findUnique({
-      where: { id: req.params.id },
+    const risk = await prisma.risk.findFirst({
+      where: { id: req.params.id, project: { companyId: req.tenantId! } },
       include: { project: true },
     });
 
@@ -349,7 +369,7 @@ router.post('/:id/close', async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: 'Risk not found' });
     }
 
-    if (user.role !== 'CEO') {
+    if (!user.isExecutive) {
       const isOwner = risk.project.ownerId === user.id;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId: risk.projectId, userId: user.id } },

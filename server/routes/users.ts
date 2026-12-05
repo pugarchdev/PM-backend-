@@ -32,8 +32,37 @@ import {
   parseAndValidateBulkUsers,
 } from '../utils/bulkUserImport.js';
 import { inviteBulkLimiter } from '../utils/rateLimiters.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
+
+class SeatLimitError extends Error {
+  status: number;
+  constructor(message: string) {
+    super(message);
+    this.status = 403;
+  }
+}
+
+async function assertCompanySeatCapacity(
+  tx: any,
+  companyId: number,
+  slotsNeeded: number
+): Promise<{ maxUsers: number | null; activeCount: number }> {
+  const locked = await tx.$queryRaw<Array<{ id: string; maxUsers: number | null }>>`
+    SELECT id, "maxUsers" FROM "Company" WHERE id = ${companyId} FOR UPDATE
+  `;
+  const companyRow = locked?.[0];
+  const activeCount = await tx.user.count({
+    where: { companyId, deletedAt: null },
+  });
+  const maxUsers = companyRow?.maxUsers ?? null;
+  if (maxUsers !== null && maxUsers !== undefined && activeCount + slotsNeeded > maxUsers) {
+    throw new SeatLimitError(`Seat limit reached (${maxUsers} users max for this company).`);
+  }
+  return { maxUsers, activeCount };
+}
 
 function sanitizeSpreadsheetCell(val: string): string {
   const str = String(val ?? '');
@@ -78,14 +107,15 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'Forbidden: Insufficient privileges to view user summary metrics.' });
     }
 
+    const companyId = req.tenantId!;
     const [totalUsers, activeUsers, pendingUsers, deletedUsers, departmentGroups] = await Promise.all([
-      prisma.user.count({ where: { deletedAt: null } }),
-      prisma.user.count({ where: { isSignupCompleted: true, deletedAt: null } }),
-      prisma.user.count({ where: { isSignupCompleted: false, deletedAt: null } }),
-      prisma.user.count({ where: { deletedAt: { not: null } } }),
+      prisma.user.count({ where: { companyId, deletedAt: null } }),
+      prisma.user.count({ where: { companyId, isSignupCompleted: true, deletedAt: null } }),
+      prisma.user.count({ where: { companyId, isSignupCompleted: false, deletedAt: null } }),
+      prisma.user.count({ where: { companyId, deletedAt: { not: null } } }),
       prisma.user.groupBy({
         by: ['department'],
-        where: { deletedAt: null },
+        where: { companyId, deletedAt: null },
         _count: { id: true },
       }),
     ]);
@@ -130,6 +160,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     } = req.query;
 
     const where: any = {
+      companyId: req.tenantId!,
       id: { in: visibleIds },
       isSignupCompleted: true,
       deletedAt: null,
@@ -270,13 +301,14 @@ router.get('/management', requireAuth, requirePermission('add_user'), async (req
           },
         };
 
+    const companyId = req.tenantId!;
     const hierarchyWhere: any = {
-      AND: [hierarchyFilter],
+      AND: [{ companyId }, hierarchyFilter],
     };
 
     const isDeletedView = status === 'deleted';
     const where: any = {
-      AND: [hierarchyFilter, isDeletedView ? { deletedAt: { not: null } } : { deletedAt: null }],
+      AND: [{ companyId }, hierarchyFilter, isDeletedView ? { deletedAt: { not: null } } : { deletedAt: null }],
     };
 
     if (status === 'pending') {
@@ -425,15 +457,16 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
       return res.status(400).json({ error: 'A valid phone number is required (7–15 digits).' });
     }
 
+    const companyId = req.tenantId!;
     const cleanEmail = normalizeEmail(email);
     const cleanPhone = phone.replace(/\D/g, '');
 
-    // Check duplicate email
+    // Check duplicate email (globally unique)
     const existingEmail = await prisma.user.findUnique({
       where: { email: cleanEmail },
     });
     if (existingEmail) {
-      if ((existingEmail as any).deletedAt !== null && (existingEmail as any).deletedAt !== undefined) {
+      if (existingEmail.companyId === companyId && existingEmail.deletedAt !== null) {
         return res.status(409).json({
           error: 'A deleted user with this email/phone already exists. Restore the account from the Deleted Users tab instead.',
         });
@@ -441,12 +474,12 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
       return res.status(400).json({ error: 'An account with this email address already exists.' });
     }
 
-    // Check duplicate phone
+    // Check duplicate phone within company
     const existingPhone = await prisma.user.findUnique({
-      where: { phone: cleanPhone },
+      where: { companyId_phone: { companyId, phone: cleanPhone } },
     });
     if (existingPhone) {
-      if ((existingPhone as any).deletedAt !== null && (existingPhone as any).deletedAt !== undefined) {
+      if (existingPhone.deletedAt !== null) {
         return res.status(409).json({
           error: 'A deleted user with this email/phone already exists. Restore the account from the Deleted Users tab instead.',
         });
@@ -454,12 +487,16 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
       return res.status(400).json({ error: 'An account with this phone number already exists.' });
     }
 
-    // Resolve Role dynamically from configured Role model
+    // Resolve Role dynamically from company-scoped Role model
     let targetRole = null;
     if (roleId) {
-      targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
+      targetRole = await prisma.role.findFirst({
+        where: { id: String(roleId), companyId, isSuperAdmin: false },
+      });
     } else if (role) {
-      targetRole = await prisma.role.findFirst({ where: { name: String(role) } });
+      targetRole = await prisma.role.findFirst({
+        where: { name: String(role), companyId, isSuperAdmin: false },
+      });
     }
 
     if (!targetRole || !targetRole.isActive) {
@@ -477,44 +514,57 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
     const assignedRoleName = targetRole.name;
     const assignedRoleId = targetRole.id;
 
-    // Validate reporting manager if provided
+    // Validate reporting manager if provided (must belong to same company)
     let assignedManagerId: string | null = null;
     if (managerId) {
-      const managerUser = await prisma.user.findUnique({
-        where: { id: String(managerId) },
+      const managerUser = await prisma.user.findFirst({
+        where: { id: String(managerId), companyId, deletedAt: null },
         include: { roleDefinition: true },
       });
-      if (managerUser) {
-        const mgrRank = managerUser.roleDefinition?.rank ?? (managerUser.role === 'CEO' || managerUser.role === 'HR' ? 1 : managerUser.role === 'CTO' ? 2 : 3);
-        if (mgrRank >= targetRole.rank) {
-          return res.status(400).json({
-            error: 'Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned.',
-          });
-        }
-        assignedManagerId = managerUser.id;
+      if (!managerUser) {
+        return res.status(400).json({ error: 'Selected reporting manager does not belong to this company.' });
       }
+      const mgrRank = managerUser.roleDefinition?.rank ?? 3;
+      if (mgrRank >= targetRole.rank) {
+        return res.status(400).json({
+          error: 'Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned.',
+        });
+      }
+      assignedManagerId = managerUser.id;
     }
 
-    const preRegistered = await prisma.user.create({
-      data: {
-        name: name.trim(),
-        email: cleanEmail,
-        phone: cleanPhone,
-        role: assignedRoleName,
-        roleId: assignedRoleId,
-        managerId: assignedManagerId,
-        department: department ? String(department).trim() : 'Operations',
-        avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name.trim())}`,
-        isSignupCompleted: false,
-      },
-      include: {
-        roleDefinition: true,
-        manager: { select: { id: true, name: true, role: true } },
-      },
-    });
+    let preRegistered: any;
+    try {
+      preRegistered = await prisma.$transaction(async (tx) => {
+        await assertCompanySeatCapacity(tx, companyId, 1);
+        return tx.user.create({
+          data: {
+            companyId,
+            name: name.trim(),
+            email: cleanEmail,
+            phone: cleanPhone,
+            role: assignedRoleName,
+            roleId: assignedRoleId,
+            managerId: assignedManagerId,
+            department: department ? String(department).trim() : 'Operations',
+            avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name.trim())}`,
+            isSignupCompleted: false,
+          },
+          include: {
+            roleDefinition: true,
+            manager: { select: { id: true, name: true, role: true } },
+          },
+        });
+      });
+    } catch (txErr: any) {
+      if (txErr instanceof SeatLimitError) {
+        return res.status(txErr.status).json({ error: txErr.message });
+      }
+      throw txErr;
+    }
 
     if (targetRole.autoAddToProjects === true) {
-      await addUserToAllExistingProjects(preRegistered.id);
+      await addUserToAllExistingProjects(preRegistered.id, companyId);
     }
 
     // Send email with portal link and pre-registered account details
@@ -562,7 +612,7 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
 router.get('/bulk-template', requireAuth, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
   try {
     const activeRoles = await prisma.role.findMany({
-      where: { isActive: true },
+      where: { companyId: req.tenantId!, isSuperAdmin: false, isActive: true },
       orderBy: { rank: 'asc' },
     });
 
@@ -683,6 +733,16 @@ router.post('/bulk-pre-register', requireAuth, inviteBulkLimiter, requirePermiss
       errors: string[];
     }> = [];
 
+    const companyId = req.tenantId!;
+    const { maxUsers, remainingSeats: initialRemaining } = await prisma.$transaction(async (tx) => {
+      const { maxUsers: cap, activeCount } = await assertCompanySeatCapacity(tx, companyId, 0);
+      return {
+        maxUsers: cap,
+        remainingSeats: cap !== null && cap !== undefined ? Math.max(0, cap - activeCount) : Infinity,
+      };
+    });
+    let remainingSeats = initialRemaining;
+
     for (const row of parsed.rows) {
       if (row.status === 'invalid' || !row.resolved) {
         results.push({
@@ -699,23 +759,43 @@ router.post('/bulk-pre-register', requireAuth, inviteBulkLimiter, requirePermiss
         continue;
       }
 
-      try {
-        const created = await prisma.user.create({
-          data: {
-            name: row.name,
-            email: row.email,
-            phone: row.phone,
-            role: row.resolved.roleName,
-            roleId: row.resolved.roleId,
-            managerId: row.resolved.managerId,
-            department: row.department,
-            avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(row.name)}`,
-            isSignupCompleted: false,
-          },
+      if (remainingSeats <= 0) {
+        results.push({
+          rowNumber: row.rowNumber,
+          name: row.name,
+          email: row.email,
+          phone: row.phone,
+          role: row.role,
+          department: row.department,
+          managerEmail: row.managerEmail,
+          status: 'failed',
+          errors: [`Company seat limit (${maxUsers}) reached`],
         });
+        continue;
+      }
+
+      try {
+        const created = await prisma.$transaction(async (tx) => {
+          await assertCompanySeatCapacity(tx, companyId, 1);
+          return tx.user.create({
+            data: {
+              companyId,
+              name: row.name,
+              email: row.email,
+              phone: row.phone,
+              role: row.resolved!.roleName,
+              roleId: row.resolved!.roleId,
+              managerId: row.resolved!.managerId,
+              department: row.department,
+              avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(row.name)}`,
+              isSignupCompleted: false,
+            },
+          });
+        });
+        remainingSeats--;
 
         if (row.resolved.autoAddToProjects) {
-          await addUserToAllExistingProjects(created.id);
+          await addUserToAllExistingProjects(created.id, companyId);
         }
 
         createdUsers.push({
@@ -819,8 +899,8 @@ router.post('/bulk-pre-register', requireAuth, inviteBulkLimiter, requirePermiss
  */
 router.post('/:id/resend-invite', requireAuth, inviteBulkLimiter, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
   try {
-    const targetUser = await prisma.user.findUnique({
-      where: { id: req.params.id },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -834,15 +914,7 @@ router.post('/:id/resend-invite', requireAuth, inviteBulkLimiter, requirePermiss
       return res.status(400).json({ error: 'User has already completed signup.' });
     }
 
-    const targetRoleRank =
-      targetUser.roleDefinition?.rank ??
-      (targetUser.role === 'CEO' || targetUser.role === 'HR'
-        ? 1
-        : targetUser.role === 'CTO'
-        ? 2
-        : targetUser.role === 'Employee'
-        ? 3
-        : 4);
+    const targetRoleRank = targetUser.roleDefinition?.rank ?? 3;
 
     if (!canManageTargetRank(req.user!, targetRoleRank)) {
       return res.status(403).json({ error: 'Cannot resend invite for a user at or above your hierarchy level' });
@@ -879,8 +951,8 @@ router.post('/:id/resend-invite', requireAuth, inviteBulkLimiter, requirePermiss
  */
 router.post('/:id/reset-otp-limit', requireAuth, inviteBulkLimiter, requirePermission('add_user'), async (req: AuthRequest, res: Response) => {
   try {
-    const targetUser = await prisma.user.findUnique({
-      where: { id: req.params.id },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -929,8 +1001,8 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
     const targetUserId = req.params.id;
     const { managerId } = req.body;
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -942,7 +1014,7 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
       return res.status(400).json({ error: 'Cannot modify reporting manager for a deleted user.' });
     }
 
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
     if (
       !canManageTargetRank(req.user!, targetRank) ||
@@ -969,20 +1041,20 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
       return res.status(400).json({ error: 'A user cannot report to themselves.' });
     }
 
-    const managerUser = await prisma.user.findUnique({
-      where: { id: String(managerId) },
+    const managerUser = await prisma.user.findFirst({
+      where: { id: String(managerId), companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
     if (!managerUser) {
-      return res.status(404).json({ error: 'Designated manager does not exist.' });
+      return res.status(404).json({ error: 'Designated manager does not exist in this company.' });
     }
 
     if ((managerUser as any).deletedAt !== null && (managerUser as any).deletedAt !== undefined) {
       return res.status(400).json({ error: 'Cannot assign a deleted user as reporting manager.' });
     }
 
-    const mgrRank = managerUser.roleDefinition?.rank ?? (managerUser.role === 'Intern' ? 4 : managerUser.role === 'Employee' ? 3 : 2);
+    const mgrRank = managerUser.roleDefinition?.rank ?? 3;
     if (mgrRank >= targetRank) {
       return res.status(400).json({
         error: 'Forbidden: A reporting manager must have a higher hierarchy level (lower rank) than the user being assigned.',
@@ -999,7 +1071,10 @@ router.patch('/:id/manager', requireAuth, requireCanManageUsers, async (req: Aut
         });
       }
       visited.add(currentCheckId);
-      const nextMgr = await prisma.user.findUnique({ where: { id: currentCheckId }, select: { managerId: true } });
+      const nextMgr = await prisma.user.findFirst({
+        where: { id: currentCheckId, companyId: req.tenantId! },
+        select: { managerId: true },
+      });
       currentCheckId = nextMgr?.managerId || null;
       if (currentCheckId && visited.has(currentCheckId)) break;
     }
@@ -1030,8 +1105,8 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
     const targetUserId = req.params.id;
     const { roleId, role } = req.body;
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -1047,8 +1122,7 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
       return res.status(400).json({ error: 'Cannot change role for a deleted user.' });
     }
 
-    const targetCurrentRank =
-      targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
+    const targetCurrentRank = targetUser.roleDefinition?.rank ?? 3;
     const callerUnrestricted = isUnrestrictedUser(req.user);
 
     if (
@@ -1060,9 +1134,13 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
 
     let targetRole = null;
     if (roleId) {
-      targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
+      targetRole = await prisma.role.findFirst({
+        where: { id: String(roleId), companyId: req.tenantId!, isSuperAdmin: false },
+      });
     } else if (role) {
-      targetRole = await prisma.role.findFirst({ where: { name: String(role) } });
+      targetRole = await prisma.role.findFirst({
+        where: { name: String(role), companyId: req.tenantId!, isSuperAdmin: false },
+      });
     }
 
     if (!targetRole) {
@@ -1093,7 +1171,7 @@ router.patch('/:id/role', requireAuth, requireCanManageUsers, async (req: AuthRe
     clearUserHierarchyCache(updated.id);
 
     if (targetRole.autoAddToProjects === true) {
-      await addUserToAllExistingProjects(updated.id);
+      await addUserToAllExistingProjects(updated.id, req.tenantId!);
     }
 
     res.json({ message: `Role updated to "${targetRole.name}".`, user: sanitizeUser(updated) });
@@ -1114,8 +1192,8 @@ router.get('/profile', requireAuth, async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'Unauthorized: Authentication required.' });
     }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
+    const user = await prisma.user.findFirst({
+      where: { id: userId, companyId: req.tenantId! },
       select: {
         id: true,
         name: true,
@@ -1160,8 +1238,8 @@ const handleProfileUpdate = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'Unauthorized: Authentication required.' });
     }
 
-    const currentUser = await prisma.user.findUnique({
-      where: { id: userId },
+    const currentUser = await prisma.user.findFirst({
+      where: { id: userId, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -1225,6 +1303,7 @@ const handleProfileUpdate = async (req: AuthRequest, res: Response) => {
         if (cleanPhone !== currentPhone) {
           const existingPhone = await prisma.user.findFirst({
             where: {
+              companyId: req.tenantId!,
               phone: cleanPhone,
               NOT: { id: userId },
             },
@@ -1264,7 +1343,7 @@ const handleProfileUpdate = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ error: 'Department must be a valid text string.' });
       }
       const trimmedDept = department.trim();
-      const isExecutive = currentUser.roleDefinition?.isExecutive ?? (currentUser.role === 'CEO');
+      const isExecutive = Boolean(currentUser.roleDefinition?.isExecutive);
       if (isExecutive) {
         if (trimmedDept.length < 2 || trimmedDept.length > 100) {
           return res.status(400).json({ error: 'Department must be between 2 and 100 characters in length.' });
@@ -1337,6 +1416,8 @@ const handleProfileUpdate = async (req: AuthRequest, res: Response) => {
       },
     });
 
+    invalidateAuthUserCache(userId);
+
     res.json({
       message: 'Profile updated successfully.',
       user: updatedUser,
@@ -1360,8 +1441,8 @@ router.get('/:id', requireAuth, requirePermission('add_user'), async (req: AuthR
   try {
     const targetUserId = req.params.id;
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       include: {
         roleDefinition: true,
         manager: {
@@ -1431,8 +1512,8 @@ router.delete('/:id', requireAuth, requireCanManageUsers, async (req: AuthReques
       return res.status(400).json({ error: 'You cannot delete your own account.' });
     }
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -1444,8 +1525,7 @@ router.delete('/:id', requireAuth, requireCanManageUsers, async (req: AuthReques
       return res.status(400).json({ error: 'User is already deleted.' });
     }
 
-    const targetRank =
-      targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
 
     if (
@@ -1487,8 +1567,8 @@ router.patch('/:id/restore', requireAuth, requireCanManageUsers, async (req: Aut
   try {
     const targetUserId = req.params.id;
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: targetUserId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: targetUserId, companyId: req.tenantId! },
       include: { roleDefinition: true },
     });
 
@@ -1500,8 +1580,7 @@ router.patch('/:id/restore', requireAuth, requireCanManageUsers, async (req: Aut
       return res.status(400).json({ error: 'User is not deleted.' });
     }
 
-    const targetRank =
-      targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : targetUser.role === 'Employee' ? 3 : 2);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
 
     if (
@@ -1511,17 +1590,28 @@ router.patch('/:id/restore', requireAuth, requireCanManageUsers, async (req: Aut
       return res.status(403).json({ error: 'Forbidden: Insufficient hierarchy privileges to restore this user.' });
     }
 
-    const updatedUser = await prisma.user.update({
-      where: { id: targetUser.id },
-      data: {
-        deletedAt: null,
-        deletedById: null,
-      },
-      include: {
-        roleDefinition: true,
-        manager: { select: { id: true, name: true, role: true } },
-      },
-    });
+    let updatedUser: any;
+    try {
+      updatedUser = await prisma.$transaction(async (tx) => {
+        await assertCompanySeatCapacity(tx, req.tenantId!, 1);
+        return tx.user.update({
+          where: { id: targetUser.id },
+          data: {
+            deletedAt: null,
+            deletedById: null,
+          },
+          include: {
+            roleDefinition: true,
+            manager: { select: { id: true, name: true, role: true } },
+          },
+        });
+      });
+    } catch (txErr: any) {
+      if (txErr instanceof SeatLimitError) {
+        return res.status(txErr.status).json({ error: txErr.message });
+      }
+      throw txErr;
+    }
 
     invalidateAuthUserCache(targetUser.id);
     clearUserHierarchyCache(targetUser.id);

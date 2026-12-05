@@ -1,15 +1,26 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { getUserHierarchyContext, canViewProject } from '../services/authorizationService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/projects/:id/changelog — Audit & Change Log for a project
 router.get('/:id/changelog', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user!;
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
+      select: { id: true },
+    });
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
     const ctx = await getUserHierarchyContext(user.id);
 
     if (!canViewProject(ctx, projectId)) {

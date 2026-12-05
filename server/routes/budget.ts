@@ -1,12 +1,14 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { calculatePlanPercentage, calculateBudgetHealth } from '../../lib/calculations.js';
 import { formatCurrency } from '../../lib/currency.js';
 import { createNotification } from '../services/notificationService.js';
 import { getUserHierarchyContext, canManageProject, canAccessBudget, canViewProject } from '../services/authorizationService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/projects/:id/budget — Get project budget analysis & phase breakdown
 router.get('/:id/budget', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -15,8 +17,8 @@ router.get('/:id/budget', requireAuth, async (req: AuthRequest, res: Response) =
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
       include: {
         phases: {
           orderBy: { order: 'asc' },
@@ -102,8 +104,8 @@ router.post('/:id/budget/spend', requireAuth, async (req: AuthRequest, res: Resp
     const { amount, phaseId, description } = req.body;
 
     const ctx = await getUserHierarchyContext(user.id);
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
       include: { owner: true, phases: true },
     });
 
@@ -146,13 +148,20 @@ router.post('/:id/budget/spend', requireAuth, async (req: AuthRequest, res: Resp
 
     // Check 90% threshold alert
     if (project.plannedBudget > 0 && newProjectSpend / project.plannedBudget >= 0.9) {
-      // Find CEO
-      const ceo = await prisma.user.findFirst({ where: { role: 'CEO' } });
+      // Find company executive
+      const ceo = await prisma.user.findFirst({
+        where: {
+          companyId: req.tenantId!,
+          deletedAt: null,
+          roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false },
+        },
+      });
 
       const alertMsg = `Project "${project.name}" spend (${formatCurrency(newProjectSpend)}) has reached ${Math.round((newProjectSpend / project.plannedBudget) * 100)}% of planned budget (${formatCurrency(project.plannedBudget)}).`;
 
       // Notify PO
       await createNotification({
+        companyId: req.tenantId!,
         userId: project.ownerId,
         projectId,
         title: 'Budget Threshold Warning (90%)',

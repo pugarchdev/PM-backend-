@@ -1,10 +1,12 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { PhaseCreateSchema, PhaseRenameSchema } from '../../lib/validators.js';
 import { getUserHierarchyContext, canManageProject } from '../services/authorizationService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // POST /api/projects/:projectId/phases - Create Phase (Project Owners and Executive)
 router.post('/projects/:projectId/phases', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -17,8 +19,8 @@ router.post('/projects/:projectId/phases', requireAuth, async (req: AuthRequest,
       return res.status(400).json({ error: validation.error.issues[0]?.message || 'Invalid input' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
       include: { phases: true },
     });
 
@@ -87,8 +89,8 @@ router.patch('/phases/:id', requireAuth, async (req: AuthRequest, res: Response)
     const ctx = await getUserHierarchyContext(user.id);
     const { name, plannedStart, plannedEnd } = req.body;
 
-    const phase = await prisma.phase.findUnique({
-      where: { id },
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId! } },
       include: { project: true },
     });
     if (!phase) {
@@ -160,8 +162,8 @@ router.post('/phases/:id/archive', requireAuth, async (req: AuthRequest, res: Re
     const { id } = req.params;
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
-    const phase = await prisma.phase.findUnique({
-      where: { id },
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId! } },
       include: { project: true },
     });
     if (!phase) {
@@ -188,8 +190,8 @@ router.delete('/phases/:id', requireAuth, async (req: AuthRequest, res: Response
     const { id } = req.params;
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
-    const phase = await prisma.phase.findUnique({
-      where: { id },
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId! } },
       include: { project: true },
     });
     if (!phase) {

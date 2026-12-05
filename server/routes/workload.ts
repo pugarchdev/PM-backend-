@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import { calculateWorkload } from '../../lib/calculations.js';
 import {
   getUserHierarchyContext,
@@ -9,6 +10,7 @@ import {
 } from '../services/authorizationService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/workload/summary - Lightweight summary metrics for workload
 router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -28,9 +30,11 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
     const weekStart = weekDate;
     const weekEnd = new Date(weekDate.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
 
+    const companyId = req.tenantId!;
     const [users, approvedLeaves] = await Promise.all([
       prisma.user.findMany({
         where: {
+          companyId,
           id: { in: visibleUserIds },
           isSignupCompleted: true,
           deletedAt: null,
@@ -39,6 +43,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
           id: true,
           allocations: {
             where: {
+              companyId,
               weekStartDate: weekDate,
               ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { projectId: { in: ctx.authorizedProjectIds } }),
             },
@@ -48,6 +53,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
           },
           tasks: {
             where: {
+              companyId,
               state: { not: 'Completed' },
               ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }),
             },
@@ -61,6 +67,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
       }),
       prisma.leaveRequest.findMany({
         where: {
+          companyId,
           requestedBy: { in: visibleUserIds },
           status: 'Approved',
           startDate: { lte: weekEnd },
@@ -172,10 +179,12 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     const weekStart = weekDate;
     const weekEnd = new Date(weekDate.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
 
+    const companyId = req.tenantId!;
     // Lean user and relation projection
     const [users, approvedLeaves] = await Promise.all([
       prisma.user.findMany({
         where: {
+          companyId,
           id: { in: visibleUserIds },
           isSignupCompleted: true,
           deletedAt: null,
@@ -189,6 +198,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
           avatarUrl: true,
           allocations: {
             where: {
+              companyId,
               weekStartDate: weekDate,
               ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { projectId: { in: ctx.authorizedProjectIds } }),
             },
@@ -201,6 +211,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
           },
           tasks: {
             where: {
+              companyId,
               state: { not: 'Completed' },
               ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }),
             },
@@ -217,6 +228,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
       // Query APPROVED leaves for visible users during active week (pending requests are never treated as approved absences)
       prisma.leaveRequest.findMany({
         where: {
+          companyId,
           requestedBy: { in: visibleUserIds },
           status: 'Approved',
           startDate: { lte: weekEnd },
@@ -406,8 +418,19 @@ router.post('/allocate', requireAuth, async (req: AuthRequest, res: Response) =>
       return res.status(400).json({ error: 'userId, projectId, weekStartDate, and allocatedHours are required' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const parsedWeekStart = new Date(weekStartDate);
+    if (Number.isNaN(parsedWeekStart.getTime())) {
+      return res.status(400).json({ error: 'Invalid weekStartDate.' });
+    }
+
+    const numericHours = Number(allocatedHours);
+    if (!Number.isFinite(numericHours) || numericHours < 0 || numericHours > 168) {
+      return res.status(400).json({ error: 'allocatedHours must be a number between 0 and 168.' });
+    }
+
+    const companyId = req.tenantId!;
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId },
       select: { ownerId: true },
     });
 
@@ -437,16 +460,16 @@ router.post('/allocate', requireAuth, async (req: AuthRequest, res: Response) =>
     const isSelf = userId === ctx.userId;
     const isSubordinate = ctx.allSubordinateIds.includes(userId);
 
-    const targetUser = await prisma.user.findUnique({
-      where: { id: userId },
+    const targetUser = await prisma.user.findFirst({
+      where: { id: userId, companyId, deletedAt: null },
       include: { roleDefinition: true },
     });
 
     if (!targetUser) {
-      return res.status(404).json({ error: 'Target user does not exist' });
+      return res.status(404).json({ error: 'Target user does not exist in this company' });
     }
 
-    const targetRank = targetUser.roleDefinition?.rank ?? (targetUser.role === 'Intern' ? 4 : 3);
+    const targetRank = targetUser.roleDefinition?.rank ?? 3;
     const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
 
     // Non-bypass callers cannot allocate users with bypassPermissions: true or equal/higher rank unless explicitly subordinate
@@ -493,17 +516,18 @@ router.post('/allocate', requireAuth, async (req: AuthRequest, res: Response) =>
         userId_projectId_weekStartDate: {
           userId,
           projectId,
-          weekStartDate: new Date(weekStartDate),
+          weekStartDate: parsedWeekStart,
         },
       },
       update: {
-        allocatedHours: Number(allocatedHours),
+        allocatedHours: numericHours,
       },
       create: {
+        companyId,
         userId,
         projectId,
-        weekStartDate: new Date(weekStartDate),
-        allocatedHours: Number(allocatedHours),
+        weekStartDate: parsedWeekStart,
+        allocatedHours: numericHours,
       },
       include: {
         user: { select: { id: true, name: true } },

@@ -1,15 +1,17 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/notifications/unread-count - Lightweight unread badge counter
 router.get('/unread-count', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.user!.id;
     const unreadCount = await prisma.notification.count({
-      where: { userId, isRead: false },
+      where: { companyId: req.tenantId!, userId, isRead: false },
     });
     res.json({ unreadCount });
   } catch (error) {
@@ -24,7 +26,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     const userId = req.user!.id;
     const { page, limit, unreadOnly } = req.query;
 
-    const where: any = { userId };
+    const where: any = { companyId: req.tenantId!, userId };
     if (unreadOnly === 'true' || unreadOnly === '1') {
       where.isRead = false;
     }
@@ -43,7 +45,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
       }),
       prisma.notification.count({ where }),
       prisma.notification.count({
-        where: { userId, isRead: false },
+        where: { companyId: req.tenantId!, userId, isRead: false },
       }),
     ]);
 
@@ -77,7 +79,7 @@ router.post('/:id/read', requireAuth, async (req: AuthRequest, res: Response) =>
     const userId = req.user!.id;
 
     const notification = await prisma.notification.findFirst({
-      where: { id, userId },
+      where: { id, companyId: req.tenantId!, userId },
     });
 
     if (!notification) {
@@ -90,7 +92,7 @@ router.post('/:id/read', requireAuth, async (req: AuthRequest, res: Response) =>
     });
 
     const unreadCount = await prisma.notification.count({
-      where: { userId, isRead: false },
+      where: { companyId: req.tenantId!, userId, isRead: false },
     });
 
     res.json({ notification: updated, unreadCount });
@@ -106,7 +108,7 @@ router.post('/read-all', requireAuth, async (req: AuthRequest, res: Response) =>
     const userId = req.user!.id;
 
     await prisma.notification.updateMany({
-      where: { userId, isRead: false },
+      where: { companyId: req.tenantId!, userId, isRead: false },
       data: { isRead: true },
     });
 
@@ -124,7 +126,7 @@ router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     const userId = req.user!.id;
 
     const notification = await prisma.notification.findFirst({
-      where: { id, userId },
+      where: { id, companyId: req.tenantId!, userId },
     });
 
     if (!notification) {
@@ -136,7 +138,7 @@ router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     });
 
     const unreadCount = await prisma.notification.count({
-      where: { userId, isRead: false },
+      where: { companyId: req.tenantId!, userId, isRead: false },
     });
 
     res.json({ success: true, unreadCount });

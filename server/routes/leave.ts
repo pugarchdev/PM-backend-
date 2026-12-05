@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import {
   getUserHierarchyContext,
   getLeaveApprover,
@@ -14,6 +15,7 @@ import {
 import { dispatchLeaveSubmissionEmails } from '../services/emailService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 const LEAVE_TYPES = ['Annual Leave', 'Sick Leave', 'Personal Leave', 'Unpaid Leave', 'Other'];
 const DAY_TYPES = ['Full day', 'Half day'];
@@ -30,8 +32,8 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     const ctx = await getUserHierarchyContext(user.id);
     const { status, scope, startDate, endDate, search, page, limit } = req.query;
 
-    const isCEOorCTO = ctx.isExecutive || ctx.roleRank <= 2 || user.role === 'CEO' || user.role === 'CTO' || ctx.roleName === 'CTO';
-    const where: Prisma.LeaveRequestWhereInput = {};
+    const isCEOorCTO = ctx.isExecutive || ctx.roleRank <= 2;
+    const where: Prisma.LeaveRequestWhereInput = { companyId: req.tenantId! };
 
     if (!isCEOorCTO || scope === 'mine') {
       // Employees and interns strictly see ONLY their own leave requests
@@ -192,19 +194,22 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
 
     const now = new Date();
 
+    const companyId = req.tenantId!;
     const [myLeaves, teamLeavesData] = await Promise.all([
       prisma.leaveRequest.findMany({
-        where: { requestedBy: user.id },
+        where: { companyId, requestedBy: user.id },
         select: { status: true, startDate: true, endDate: true },
       }),
       (ctx.isExecutive || ctx.allSubordinateIds.length > 0)
         ? (async () => {
             const subordinateIds = ctx.isExecutive
-              ? (await prisma.user.findMany({ select: { id: true } })).map((u) => u.id).filter((id) => id !== user.id)
+              ? (await prisma.user.findMany({ where: { companyId, deletedAt: null }, select: { id: true } }))
+                  .map((u) => u.id)
+                  .filter((id) => id !== user.id)
               : ctx.allSubordinateIds;
 
             const leaves = await prisma.leaveRequest.findMany({
-              where: { requestedBy: { in: subordinateIds } },
+              where: { companyId, requestedBy: { in: subordinateIds } },
               select: { status: true, startDate: true, endDate: true },
             });
 
@@ -290,8 +295,10 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
     }
 
     // Prevent duplicate pending or approved requests for overlapping dates
+    const companyId = req.tenantId!;
     const overlapping = await prisma.leaveRequest.findFirst({
       where: {
+        companyId,
         requestedBy: user.id,
         status: { in: ['Pending', 'Approved'] },
         startDate: { lte: end },
@@ -305,13 +312,14 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const isCEOUser = user.role === 'CEO' || (ctx.isExecutive && ctx.roleRank === 1);
+    const isCEOUser = ctx.isExecutive && ctx.roleRank === 1;
 
-    // Resolve designated approver using dynamic reporting hierarchy (CEO has no approver)
+    // Resolve designated approver using dynamic reporting hierarchy (Top executive has no approver)
     const approver = isCEOUser ? null : await getLeaveApprover(user.id);
 
     const leave = await prisma.leaveRequest.create({
       data: {
+        companyId,
         requestedBy: user.id,
         startDate: start,
         endDate: end,
@@ -350,6 +358,7 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
       try {
         await prisma.notification.create({
           data: {
+            companyId,
             userId: approver.id,
             title: 'New Leave Request Pending Review',
             message: `${user.name} submitted a ${leaveType} request (${dayType || 'Full day'}) for your review.`,
@@ -418,8 +427,8 @@ router.post('/:id/decide', requireAuth, async (req: AuthRequest, res: Response) 
       return res.status(400).json({ error: 'A review note is required when sending back or declining a request.' });
     }
 
-    const leave = await prisma.leaveRequest.findUnique({
-      where: { id },
+    const leave = await prisma.leaveRequest.findFirst({
+      where: { id, companyId: req.tenantId! },
       include: {
         requester: {
           select: { id: true, name: true, role: true, department: true },
@@ -479,6 +488,7 @@ router.post('/:id/decide', requireAuth, async (req: AuthRequest, res: Response) 
     try {
       await prisma.notification.create({
         data: {
+          companyId: req.tenantId!,
           userId: leave.requestedBy,
           title: `Leave Request ${updatedStatus}`,
           message: `Your ${leave.leaveType} request was ${updatedStatus.toLowerCase()} by ${user.name}.`,
@@ -505,7 +515,9 @@ const handleWithdraw = async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
-    const leave = await prisma.leaveRequest.findUnique({ where: { id } });
+    const leave = await prisma.leaveRequest.findFirst({
+      where: { id, companyId: req.tenantId! },
+    });
 
     if (!leave) {
       return res.status(404).json({ error: 'Leave request not found.' });

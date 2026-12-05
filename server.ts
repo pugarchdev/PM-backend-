@@ -8,12 +8,14 @@ if (!process.env.DATABASE_URL || !process.env.APP_URL) {
 dotenv.config();
 
 import express, { Request, Response, NextFunction } from 'express';
+import crypto from 'crypto';
 import http from 'http';
 import cors from 'cors';
 import helmet from 'helmet';
 import multer from 'multer';
 
 import { authenticate } from './server/auth.js';
+import { requireTenantContext } from './server/middleware/tenant.js';
 import { initSocket, getIO } from './server/socket.js';
 import { isAllowedOrigin } from './server/utils/origins.js';
 import { globalApiLimiter } from './server/utils/rateLimiters.js';
@@ -40,6 +42,8 @@ import usersRouter from './server/routes/users.js';
 import rolesRouter from './server/routes/roles.js';
 import permissionsRouter from './server/routes/permissions.js';
 import leaveRouter from './server/routes/leave.js';
+import employeeCornerRouter from './server/routes/employeeCorner.js';
+import superAdminRouter from './server/routes/superAdmin.js';
 import { processDueReminders } from './server/services/reminderService.js';
 
 const app = express();
@@ -144,44 +148,23 @@ app.get('/api/health', (req, res) => {
 // Global Auth Middleware
 app.use(authenticate);
 
-// Authentication
+// Authentication & SuperAdmin
 app.use('/api/auth', authRouter);
-
-// Domain Routers
-app.use('/api/projects', projectsRouter);
-app.use('/api', phasesRouter);
-app.use('/api/tasks', tasksRouter);
-
-app.post('/api/quality-checks/:id/toggle', (req, res, next) => {
-  req.url = `/quality-checks/${req.params.id}/toggle`;
-  tasksRouter(req, res, next);
-});
-
-app.use('/api/issues', issuesRouter);
-app.use('/api/risks', risksRouter);
-app.use('/api/milestones', milestonesRouter);
-app.use('/api/alerts', alertsRouter);
-app.use('/api/workload', workloadRouter);
-app.use('/api/calendar', calendarRouter);
-app.use('/api/users', usersRouter);
-app.use('/api/roles', rolesRouter);
-app.use('/api/permissions', permissionsRouter);
-
-// Phase 2 Routers
-app.use('/api/notifications', notificationsRouter);
-app.use('/api', chatRouter);
-app.use('/api/approvals', approvalsRouter);
-app.use('/api/projects', baselinesRouter);
-app.use('/api/projects', changelogRouter);
-app.use('/api/projects', budgetRouter);
-app.use('/api/portfolio', portfolioRouter);
-app.use('/api', documentsRouter);
-app.use('/api/leave', leaveRouter);
+app.use('/api/super-admin', superAdminRouter);
 
 // Internal cron endpoint for processing due reminders (protected by CRON_SECRET)
 app.post('/api/internal/process-reminders', async (req, res) => {
   const secret = process.env.CRON_SECRET;
-  if (!secret || req.headers.authorization !== `Bearer ${secret}`) {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const expectedHeader = secret ? `Bearer ${secret}` : '';
+  const isAuthorized =
+    Boolean(secret) &&
+    authHeader.length > 0 &&
+    crypto.timingSafeEqual(
+      crypto.createHash('sha256').update(authHeader).digest(),
+      crypto.createHash('sha256').update(expectedHeader).digest()
+    );
+  if (!isAuthorized) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -193,6 +176,38 @@ app.post('/api/internal/process-reminders', async (req, res) => {
     return res.status(500).json({ error: 'Failed to process reminders' });
   }
 });
+
+// Domain Routers (Tenant-Scoped)
+app.use('/api/projects', requireTenantContext, projectsRouter);
+app.use('/api', requireTenantContext, phasesRouter);
+app.use('/api/tasks', requireTenantContext, tasksRouter);
+
+app.post('/api/quality-checks/:id/toggle', requireTenantContext, (req, res, next) => {
+  req.url = `/quality-checks/${req.params.id}/toggle`;
+  tasksRouter(req, res, next);
+});
+
+app.use('/api/issues', requireTenantContext, issuesRouter);
+app.use('/api/risks', requireTenantContext, risksRouter);
+app.use('/api/milestones', requireTenantContext, milestonesRouter);
+app.use('/api/alerts', requireTenantContext, alertsRouter);
+app.use('/api/workload', requireTenantContext, workloadRouter);
+app.use('/api/calendar', requireTenantContext, calendarRouter);
+app.use('/api/users', requireTenantContext, usersRouter);
+app.use('/api/roles', requireTenantContext, rolesRouter);
+app.use('/api/permissions', requireTenantContext, permissionsRouter);
+
+// Phase 2 Routers (Tenant-Scoped)
+app.use('/api/notifications', requireTenantContext, notificationsRouter);
+app.use('/api', requireTenantContext, chatRouter);
+app.use('/api/approvals', requireTenantContext, approvalsRouter);
+app.use('/api/projects', requireTenantContext, baselinesRouter);
+app.use('/api/projects', requireTenantContext, changelogRouter);
+app.use('/api/projects', requireTenantContext, budgetRouter);
+app.use('/api/portfolio', requireTenantContext, portfolioRouter);
+app.use('/api', requireTenantContext, documentsRouter);
+app.use('/api/leave', requireTenantContext, leaveRouter);
+app.use('/api/employee-corner', requireTenantContext, employeeCornerRouter);
 
 // Global Express error handler
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {

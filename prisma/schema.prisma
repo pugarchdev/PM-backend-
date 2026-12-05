@@ -8,10 +8,41 @@ datasource db {
   directUrl = env("DIRECT_URL")
 }
 
+model Company {
+  id                Int                    @id @default(autoincrement())
+  name              String
+  slug              String                 @unique
+  status            String                 @default("ACTIVE") // 'ACTIVE' | 'SUSPENDED'
+  contactEmail      String?
+  contactPhone      String?
+  address           String?
+  logoUrl           String?
+  maxUsers          Int?
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+  users             User[]
+  roles             Role[]
+  configurations    Configuration[]
+  projects          Project[]
+  notifications     Notification[]
+  reminders         Reminder[]
+  leaveRequests     LeaveRequest[]
+  calendarEvents    CompanyCalendarEvent[]
+  experienceLetters ExperienceLetter[]
+  tasks             Task[]
+  issues            Issue[]
+  documents         Document[]
+  allocations       Allocation[]
+
+  @@index([status])
+}
+
 model User {
   id                        String              @id @default(cuid())
+  companyId                 Int?
+  employeeId                String?
   email                     String              @unique
-  phone                     String?             @unique
+  phone                     String?
   password                  String?
   resetToken                String?
   resetTokenExpiry          DateTime?
@@ -28,6 +59,7 @@ model User {
   deletedById               String?
   createdAt                 DateTime            @default(now())
   updatedAt                 DateTime            @updatedAt
+  company                   Company?            @relation(fields: [companyId], references: [id], onDelete: Cascade)
   roleDefinition            Role?               @relation(fields: [roleId], references: [id], onDelete: SetNull)
   manager                   User?               @relation("ReportingLine", fields: [managerId], references: [id], onDelete: SetNull)
   subordinates              User[]              @relation("ReportingLine")
@@ -59,7 +91,11 @@ model User {
   createdCalendarEvents     CompanyCalendarEvent[] @relation("CalendarEventCreator")
   permission                Permission?         @relation("UserPermission")
   updatedPermissions        Permission[]        @relation("UpdatedPermissions")
+  experienceLetter          ExperienceLetter?
 
+  @@unique([companyId, phone])
+  @@unique([companyId, employeeId])
+  @@index([companyId])
   @@index([role])
   @@index([roleId])
   @@index([managerId])
@@ -68,8 +104,11 @@ model User {
 
 model Role {
   id                String   @id @default(cuid())
-  name              String   @unique
+  companyId         Int?
+  name              String
   rank              Int      // 1 = Highest executive, 2 = Senior, 3 = Staff, 4 = Intern, etc.
+  isSuperAdmin      Boolean  @default(false)
+  isSystemRole      Boolean  @default(false)
   isExecutive       Boolean  @default(false)
   canManageUsers    Boolean  @default(false)
   bypassPermissions Boolean  @default(false)
@@ -77,19 +116,26 @@ model Role {
   isActive          Boolean  @default(true)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
+  company           Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
   users             User[]
 
+  @@unique([companyId, name])
+  @@index([companyId])
   @@index([rank])
   @@index([name])
 }
 
 model Configuration {
   id        String   @id @default(cuid())
+  companyId Int?
   name      String
-  key       String   @unique
+  key       String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
+  @@unique([companyId, key])
+  @@index([companyId])
   @@map("configuration")
 }
 
@@ -108,6 +154,7 @@ model Permission {
 
 model Project {
   id               String              @id @default(cuid())
+  companyId        Int
   name             String
   goal             String
   ownerId          String
@@ -133,12 +180,14 @@ model Project {
   issues           Issue[]
   milestones       Milestone[]
   phases           Phase[]
+  company          Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
   owner            User                @relation("ProjectOwner", fields: [ownerId], references: [id])
   memberships      ProjectMembership[]
   risks            Risk[]
   statusLogs       StatusOverrideLog[]
   subProjects      SubProject[]
 
+  @@index([companyId])
   @@index([ownerId])
 }
 
@@ -207,6 +256,7 @@ model Phase {
 
 model Task {
   id             String         @id @default(cuid())
+  companyId      Int
   phaseId        String
   title          String
   description    String?
@@ -231,10 +281,14 @@ model Task {
   issues         Issue[]
   qualityChecks  QualityCheck[]
   risks          Risk[]
+  company        Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
   assignee       User?          @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
   createdBy      User?          @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)
   phase          Phase          @relation(fields: [phaseId], references: [id], onDelete: Cascade)
 
+  @@index([companyId])
+  @@index([companyId, assigneeId])
+  @@index([companyId, state])
   @@index([phaseId])
   @@index([assigneeId])
   @@index([createdById])
@@ -295,6 +349,7 @@ model Risk {
 
 model Issue {
   id            String    @id @default(cuid())
+  companyId     Int
   projectId     String
   subProjectId  String?
   taskId        String?
@@ -311,6 +366,7 @@ model Issue {
   reopenComment     String?
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
+  company           Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   owner             User              @relation("IssueOwner", fields: [ownerId], references: [id])
   assignee          User?             @relation("IssueAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
   project           Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
@@ -319,6 +375,9 @@ model Issue {
   task              Task?             @relation(fields: [taskId], references: [id], onDelete: SetNull)
   attachments       IssueAttachment[]
 
+  @@index([companyId])
+  @@index([companyId, state])
+  @@index([companyId, assigneeId])
   @@index([projectId])
   @@index([subProjectId])
   @@index([ownerId])
@@ -344,22 +403,27 @@ model IssueAttachment {
 
 model Allocation {
   id             String   @id @default(cuid())
+  companyId      Int
   userId         String
   projectId      String
   weekStartDate  DateTime
   allocatedHours Float    @default(0)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   project        Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
   user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, projectId, weekStartDate])
+  @@index([companyId])
+  @@index([companyId, weekStartDate])
   @@index([projectId])
   @@index([userId])
 }
 
 model Notification {
   id        String   @id @default(cuid())
+  companyId Int
   userId    String
   projectId String?
   title     String
@@ -369,8 +433,11 @@ model Notification {
   isPush    Boolean  @default(false)
   linkUrl   String?
   createdAt DateTime @default(now())
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([companyId])
+  @@index([companyId, userId])
   @@index([userId, isRead])
   @@index([projectId])
 }
@@ -493,6 +560,7 @@ model ApprovalRequest {
 
 model Document {
   id             String            @id @default(cuid())
+  companyId      Int
   projectId      String
   title          String
   description    String?
@@ -501,10 +569,12 @@ model Document {
   uploadedBy     String
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
+  company        Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   project        Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
   uploader       User              @relation("DocUploader", fields: [uploadedBy], references: [id])
   versions       DocumentVersion[]
 
+  @@index([companyId])
   @@index([projectId])
   @@index([uploadedBy])
 }
@@ -530,6 +600,7 @@ model DocumentVersion {
 
 model Reminder {
   id           String    @id @default(cuid())
+  companyId    Int
   userId       String
   title        String
   description  String?
@@ -541,8 +612,11 @@ model Reminder {
   isCompleted  Boolean   @default(false)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
+  company      Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
   user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([companyId])
+  @@index([companyId, userId])
   @@index([userId, reminderDate])
   @@index([triggeredAt, remindAt])
   @@index([userId, dismissedAt, remindAt])
@@ -550,6 +624,7 @@ model Reminder {
 
 model LeaveRequest {
   id          String    @id @default(cuid())
+  companyId   Int
   requestedBy String
   startDate   DateTime
   endDate     DateTime
@@ -562,9 +637,11 @@ model LeaveRequest {
   reviewedAt  DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
   requester   User      @relation("LeaveRequester", fields: [requestedBy], references: [id], onDelete: Cascade)
   reviewer    User?     @relation("LeaveReviewer", fields: [reviewedBy], references: [id], onDelete: SetNull)
 
+  @@index([companyId])
   @@index([requestedBy])
   @@index([reviewedBy])
   @@index([status])
@@ -572,15 +649,44 @@ model LeaveRequest {
 
 model CompanyCalendarEvent {
   id          String    @id @default(cuid())
+  companyId   Int
   title       String
   description String?
   startDate   DateTime
   endDate     DateTime?
   eventType   String    @default("HOLIDAY") // "HOLIDAY" | "COMPANY_EVENT" | "NON_WORKING"
   createdById String?
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
   createdBy   User?     @relation("CalendarEventCreator", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  @@index([companyId])
   @@index([startDate])
+}
+
+model ExperienceLetter {
+  id              String    @id @default(cuid())
+  companyId       Int
+  userId          String    @unique
+  employeeName    String
+  employeeId      String
+  designation     String
+  department      String
+  dateOfJoining   DateTime
+  lastWorkingDate DateTime?
+  letterIssueDate DateTime?
+  status          String    @default("NOT_ELIGIBLE")
+  sourceType      String    @default("GENERATED")
+  fileKey         String?
+  fileName        String?
+  remarks         String?
+  issuedById      String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  company         Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([status])
 }

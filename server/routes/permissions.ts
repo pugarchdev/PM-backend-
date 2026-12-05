@@ -4,6 +4,7 @@ import {
   requireAuth,
   requireUnrestricted,
 } from '../auth.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 import {
   getConfigurations,
   createConfiguration,
@@ -13,11 +14,12 @@ import {
 } from '../services/permissionService.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/permissions/configurations — List all configuration permission keys
 router.get('/configurations', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const configurations = await getConfigurations();
+    const configurations = await getConfigurations(req.tenantId!);
     res.json(configurations);
   } catch (error: any) {
     if (error instanceof PermissionServiceError) {
@@ -28,11 +30,11 @@ router.get('/configurations', requireAuth, async (req: AuthRequest, res: Respons
   }
 });
 
-// POST /api/permissions/configurations — Create new configuration key (restricted to unrestricted executive)
+// POST /api/permissions/configurations — Create new company-scoped configuration key (restricted to unrestricted executive)
 router.post('/configurations', requireAuth, requireUnrestricted, async (req: AuthRequest, res: Response) => {
   try {
     const { name, key } = req.body || {};
-    const created = await createConfiguration(req.user, { name, key });
+    const created = await createConfiguration(req.user, { name, key }, req.tenantId!);
     res.status(201).json(created);
   } catch (error: any) {
     if (error instanceof PermissionServiceError) {

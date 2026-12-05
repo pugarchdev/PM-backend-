@@ -5,8 +5,10 @@ import { determineApprovalRoute } from '../../lib/calculations.js';
 import { formatCurrency } from '../../lib/currency.js';
 import { createNotification } from '../services/notificationService.js';
 import { getUserHierarchyContext, canManageProject, canViewProject } from '../services/authorizationService.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
 // GET /api/approvals/summary — Fast aggregation of approval metrics
 router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -15,7 +17,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId } = req.query;
 
-    let whereClause: any = {};
+    let whereClause: any = { project: { companyId: req.tenantId! } };
     if (projectId && projectId !== 'ALL') {
       const targetProjectId = String(projectId);
       if (!canViewProject(ctx, targetProjectId)) {
@@ -24,6 +26,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
       whereClause.projectId = targetProjectId;
     } else if (!ctx.isExecutive) {
       whereClause = {
+        project: { companyId: req.tenantId! },
         OR: [
           { approverId: user.id },
           { requestedBy: user.id },
@@ -85,16 +88,18 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     } = req.query;
 
     const ctx = await getUserHierarchyContext(user.id);
-    let whereClause: any = {};
+    const baseTenantFilter = { project: { companyId: req.tenantId! } };
+    let whereClause: any = { ...baseTenantFilter };
 
     if (filter === 'actionable') {
-      whereClause = { approverId: user.id, state: 'Pending' };
+      whereClause = { ...baseTenantFilter, approverId: user.id, state: 'Pending' };
     } else if (filter === 'mine') {
-      whereClause = { requestedBy: user.id };
+      whereClause = { ...baseTenantFilter, requestedBy: user.id };
     } else if (ctx.isExecutive) {
-      whereClause = {}; // Executive sees all approvals
+      whereClause = { ...baseTenantFilter }; // Executive sees all approvals in their company
     } else {
       whereClause = {
+        ...baseTenantFilter,
         OR: [
           { approverId: user.id },
           { requestedBy: user.id },
@@ -105,7 +110,18 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     }
 
     if (projectId && projectId !== 'ALL') {
-      whereClause.projectId = String(projectId);
+      const targetProjectId = String(projectId);
+      const targetProject = await prisma.project.findFirst({
+        where: { id: targetProjectId, companyId: req.tenantId! },
+        select: { id: true },
+      });
+      if (!targetProject) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!ctx.isExecutive && !canViewProject(ctx, targetProjectId)) {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this project.' });
+      }
+      whereClause.projectId = targetProjectId;
     }
     if (type && type !== 'ALL') {
       whereClause.type = String(type);
@@ -186,8 +202,16 @@ router.get('/project/:projectId', requireAuth, async (req: AuthRequest, res: Res
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
 
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
+      select: { id: true, ownerId: true },
+    });
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
     if (!ctx.isExecutive) {
-      const isOwner = await prisma.project.findFirst({ where: { id: projectId, ownerId: user.id } });
+      const isOwner = project.ownerId === user.id ? project : null;
       const isMember = await prisma.projectMembership.findUnique({
         where: { projectId_userId: { projectId, userId: user.id } },
       });
@@ -197,7 +221,7 @@ router.get('/project/:projectId', requireAuth, async (req: AuthRequest, res: Res
     }
 
     const approvals = await prisma.approvalRequest.findMany({
-      where: { projectId },
+      where: { projectId, project: { companyId: req.tenantId! } },
       orderBy: { requestedAt: 'desc' },
       include: {
         project: { select: { id: true, name: true, ownerId: true } },
@@ -232,8 +256,8 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'projectId, type, summary, and detail are required' });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId: req.tenantId! },
       include: { owner: true },
     });
 
@@ -259,9 +283,13 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Find a CEO in the system for routing
+    // Find an executive in the same company for routing
     const ceo = await prisma.user.findFirst({
-      where: { role: 'CEO' },
+      where: {
+        companyId: req.tenantId!,
+        deletedAt: null,
+        roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false },
+      },
     });
     const ceoId = ceo?.id || project.ownerId;
 
@@ -300,6 +328,7 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
 
     // Notify the designated approver
     await createNotification({
+      companyId: req.tenantId!,
       userId: route.designatedApproverId,
       projectId,
       title: `Approval Required: ${summary}`,
@@ -327,8 +356,8 @@ router.post('/:id/decide', requireAuth, async (req: AuthRequest, res: Response) 
       return res.status(400).json({ error: 'action must be APPROVE or SEND_BACK' });
     }
 
-    const approval = await prisma.approvalRequest.findUnique({
-      where: { id },
+    const approval = await prisma.approvalRequest.findFirst({
+      where: { id, project: { companyId: req.tenantId! } },
       include: {
         project: true,
         requester: true,
@@ -426,8 +455,19 @@ router.post('/:id/decide', requireAuth, async (req: AuthRequest, res: Response) 
       }
     } else if (approval.type === 'Timeline') {
       if (payloadData.milestoneId && payloadData.newForecastDate) {
+        const verifiedMilestone = await prisma.milestone.findFirst({
+          where: {
+            id: String(payloadData.milestoneId),
+            projectId: approval.projectId,
+            project: { companyId: req.tenantId! },
+          },
+          select: { id: true },
+        });
+        if (!verifiedMilestone) {
+          return res.status(404).json({ error: 'Target milestone not found in this project.' });
+        }
         await prisma.milestone.update({
-          where: { id: payloadData.milestoneId },
+          where: { id: verifiedMilestone.id },
           data: { forecastDate: new Date(payloadData.newForecastDate) },
         });
         changeLogDetails += ` (Milestone updated to ${payloadData.newForecastDate})`;
@@ -476,8 +516,8 @@ router.post('/:id/resubmit', requireAuth, async (req: AuthRequest, res: Response
     const user = req.user!;
     const { summary, detail, impact, payload } = req.body;
 
-    const prevRequest = await prisma.approvalRequest.findUnique({
-      where: { id },
+    const prevRequest = await prisma.approvalRequest.findFirst({
+      where: { id, project: { companyId: req.tenantId! } },
       include: { project: true },
     });
 
@@ -485,7 +525,7 @@ router.post('/:id/resubmit', requireAuth, async (req: AuthRequest, res: Response
       return res.status(404).json({ error: 'Original approval request not found' });
     }
 
-    if (prevRequest.requestedBy !== user.id && user.role !== 'CEO') {
+    if (prevRequest.requestedBy !== user.id && !user.isExecutive) {
       return res.status(403).json({ error: 'Only the original requester can revise and resubmit this request.' });
     }
 
@@ -518,6 +558,7 @@ router.post('/:id/resubmit', requireAuth, async (req: AuthRequest, res: Response
 
     // Notify approver
     await createNotification({
+      companyId: req.tenantId!,
       userId: prevRequest.approverId,
       projectId: prevRequest.projectId,
       title: `Revised Request (v${newVersion}): ${newApproval.summary}`,

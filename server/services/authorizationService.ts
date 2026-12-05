@@ -3,6 +3,7 @@ import { AuthenticatedUser } from '../auth.js';
 
 export interface UserHierarchyContext {
   userId: string;
+  companyId: number | null;
   name: string;
   email: string;
   roleName: string;
@@ -69,6 +70,8 @@ export async function getUserHierarchyContext(userId: string): Promise<UserHiera
         throw new Error(`User not found: ${userId}`);
       }
 
+      const companyId = user.companyId ?? null;
+
       // 1. Resolve role and capabilities
       let roleName = user.role;
       let roleRank = 999;
@@ -85,9 +88,9 @@ export async function getUserHierarchyContext(userId: string): Promise<UserHiera
         bypassPermissions = Boolean(user.roleDefinition.bypassPermissions);
         autoAddToProjects = Boolean(user.roleDefinition.autoAddToProjects);
       } else {
-        // Fallback: look up Role by user.role string name
+        // Fallback: look up Role by user.role string name within the same company
         const matchedRole = await prisma.role.findFirst({
-          where: { name: user.role, isActive: true },
+          where: { companyId, name: user.role, isActive: true, isSuperAdmin: false },
         });
         if (matchedRole) {
           roleName = matchedRole.name;
@@ -109,26 +112,30 @@ export async function getUserHierarchyContext(userId: string): Promise<UserHiera
       }
 
       // 2 & 3. Run direct subordinates and authorized projects queries concurrently in parallel
-      const directSubordinatesPromise = prisma.user.findMany({
-        where: { managerId: user.id },
-        include: { roleDefinition: true },
-      });
+      const directSubordinatesPromise = companyId
+        ? prisma.user.findMany({
+            where: { companyId, managerId: user.id, deletedAt: null },
+            include: { roleDefinition: true },
+          })
+        : Promise.resolve([]);
 
       let authorizedProjectsPromise: Promise<string[]>;
-      if (isExecutive) {
-        // Executive has organization-wide project visibility
+      if (!companyId) {
+        authorizedProjectsPromise = Promise.resolve([]);
+      } else if (isExecutive) {
+        // Executive has organization-wide project visibility within their company
         authorizedProjectsPromise = prisma.project
-          .findMany({ select: { id: true } })
+          .findMany({ where: { companyId }, select: { id: true } })
           .then((allProjects) => allProjects.map((p) => p.id));
       } else {
         // Non-executive project access is determined by ownership, membership, or task assignment
         authorizedProjectsPromise = Promise.all([
           prisma.project.findMany({
-            where: { ownerId: user.id },
+            where: { companyId, ownerId: user.id },
             select: { id: true },
           }),
           prisma.task.findMany({
-            where: { assigneeId: user.id },
+            where: { companyId, assigneeId: user.id },
             select: { phase: { select: { projectId: true } } },
           }),
         ]).then(([ownedProjects, taskProjects]) => {
@@ -165,10 +172,10 @@ export async function getUserHierarchyContext(userId: string): Promise<UserHiera
       }
 
       // Breadth-first search for multi-level subordinate hierarchy
-      while (queue.length > 0) {
+      while (queue.length > 0 && companyId) {
         const current = queue.shift()!;
         const nextLevel = await prisma.user.findMany({
-          where: { managerId: current.id },
+          where: { companyId, managerId: current.id, deletedAt: null },
           include: { roleDefinition: true },
         });
 
@@ -186,6 +193,7 @@ export async function getUserHierarchyContext(userId: string): Promise<UserHiera
 
       const context: UserHierarchyContext = {
         userId: user.id,
+        companyId,
         name: user.name,
         email: user.email,
         roleName,
@@ -417,10 +425,12 @@ export function canManageIssue(
  * Returns list of user IDs visible to current user on the workload screen
  */
 export async function getVisibleWorkloadUserIds(ctx: UserHierarchyContext): Promise<string[]> {
+  if (!ctx.companyId) return [ctx.userId];
+
   if (ctx.bypassPermissions || ctx.isExecutive) {
-    // Executive / unrestricted users have organization-wide workload visibility
+    // Executive / unrestricted users have organization-wide workload visibility within their company
     const allUsers = await prisma.user.findMany({
-      where: { deletedAt: null },
+      where: { companyId: ctx.companyId, deletedAt: null },
       select: { id: true },
     });
     return allUsers.map((u) => u.id);
@@ -430,9 +440,11 @@ export async function getVisibleWorkloadUserIds(ctx: UserHierarchyContext): Prom
     // Roles with autoAddToProjects see themselves and all users strictly below their rank (excluding bypassPermissions)
     const lowerRankUsers = await prisma.user.findMany({
       where: {
+        companyId: ctx.companyId,
         deletedAt: null,
         roleDefinition: {
           is: {
+            companyId: ctx.companyId,
             rank: { gt: ctx.roleRank },
             bypassPermissions: false,
           },
@@ -464,6 +476,7 @@ export async function getVisibleWorkloadUserIds(ctx: UserHierarchyContext): Prom
 
   const bypassUsers = await prisma.user.findMany({
     where: {
+      companyId: ctx.companyId,
       id: { in: idsToCheck },
       roleDefinition: {
         is: {
@@ -482,10 +495,12 @@ export async function getVisibleWorkloadUserIds(ctx: UserHierarchyContext): Prom
  * Returns list of user IDs visible to current user in user directory
  */
 export async function getVisibleDirectoryUserIds(ctx: UserHierarchyContext): Promise<string[]> {
+  if (!ctx.companyId) return [ctx.userId];
+
   if (ctx.isExecutive || ctx.canManageUsers) {
-    // Executive and HR/User Managers see all active users
+    // Executive and HR/User Managers see all active users in their company
     const allUsers = await prisma.user.findMany({
-      where: { deletedAt: null },
+      where: { companyId: ctx.companyId, deletedAt: null },
       select: { id: true },
     });
     return allUsers.map((u) => u.id);
@@ -497,14 +512,12 @@ export async function getVisibleDirectoryUserIds(ctx: UserHierarchyContext): Pro
   ctx.allSubordinateIds.forEach((id) => visibleIds.add(id));
 
   if (ctx.roleRank <= 2 || ctx.autoAddToProjects) {
-    // Leadership roles (e.g. CTO) can see all users strictly below their rank (Employees & Interns)
+    // Leadership roles can see all users strictly below their rank in the same company
     const lowerRankUsers = await prisma.user.findMany({
       where: {
+        companyId: ctx.companyId,
         deletedAt: null,
-        OR: [
-          { roleDefinition: { is: { rank: { gt: ctx.roleRank }, bypassPermissions: false } } },
-          { role: { in: ['Employee', 'Intern'] } },
-        ],
+        roleDefinition: { is: { companyId: ctx.companyId, rank: { gt: ctx.roleRank }, bypassPermissions: false } },
       },
       select: { id: true },
     });
@@ -513,19 +526,17 @@ export async function getVisibleDirectoryUserIds(ctx: UserHierarchyContext): Pro
 
   // Check if current user is an owner of at least one project
   const ownedProjectsCount = await prisma.project.count({
-    where: { ownerId: ctx.userId },
+    where: { companyId: ctx.companyId, ownerId: ctx.userId },
   });
   const isProjectOwner = ownedProjectsCount > 0;
 
   if (isProjectOwner) {
-    // Project owners need to see all employees across the organization to staff them onto projects
+    // Project owners need to see all employees across their company to staff them onto projects
     const allEmployees = await prisma.user.findMany({
       where: {
+        companyId: ctx.companyId,
         deletedAt: null,
-        OR: [
-          { role: 'Employee' },
-          { roleDefinition: { is: { rank: 3 } } },
-        ],
+        roleDefinition: { is: { companyId: ctx.companyId, rank: 3 } },
       },
       select: { id: true },
     });
@@ -589,22 +600,21 @@ export async function getVisibleDirectoryUserIds(ctx: UserHierarchyContext): Pro
 export async function getLeaveApprover(userId: string): Promise<{ id: string; name: string; email: string; role: string } | null> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { id: true, role: true, managerId: true },
+    select: { id: true, companyId: true, role: true, managerId: true, roleDefinition: { select: { isExecutive: true, rank: true } } },
   });
 
-  if (!user || user.role === 'CEO') {
+  if (!user || !user.companyId || user.roleDefinition?.isExecutive || user.roleDefinition?.rank === 1) {
     return null;
   }
 
   if (!user.managerId) {
-    // If no direct manager, find the highest-ranking executive or active administrator (excluding the user themselves)
+    // If no direct manager, find the highest-ranking executive or active administrator in the same company
     const executive = await prisma.user.findFirst({
       where: {
+        companyId: user.companyId,
+        deletedAt: null,
         id: { not: userId },
-        OR: [
-          { roleDefinition: { isExecutive: true, isActive: true } },
-          { role: 'CEO' },
-        ],
+        roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false },
       },
       select: { id: true, name: true, email: true, role: true },
       orderBy: { createdAt: 'asc' },
@@ -612,8 +622,8 @@ export async function getLeaveApprover(userId: string): Promise<{ id: string; na
     return executive;
   }
 
-  const manager = await prisma.user.findUnique({
-    where: { id: user.managerId },
+  const manager = await prisma.user.findFirst({
+    where: { id: user.managerId, companyId: user.companyId, deletedAt: null },
     select: { id: true, name: true, email: true, role: true },
   });
 
@@ -642,78 +652,58 @@ export async function resolveLeaveNotificationRecipients(
     },
   });
 
-  if (!requester) {
+  if (!requester || !requester.companyId) {
     return [];
   }
 
-  const requesterRank =
-    requester.roleDefinition?.rank ??
-    (requester.role === 'CEO' ? 1 : requester.role === 'CTO' ? 2 : requester.role === 'Intern' ? 4 : 3);
-  const requesterRoleName = (requester.roleDefinition?.name || requester.role || '').toUpperCase();
-  const isExecutive = requester.roleDefinition?.isExecutive || requesterRank === 1 || requesterRoleName === 'CEO';
-  const isCTO = !isExecutive && (requesterRank === 2 || requesterRoleName === 'CTO' || requesterRoleName === 'PROJECTOWNER');
+  const companyId = requester.companyId;
+  const requesterRank = requester.roleDefinition?.rank ?? 3;
+  const isExecutive = Boolean(requester.roleDefinition?.isExecutive) || requesterRank === 1;
+  const isCTO = !isExecutive && requesterRank === 2;
 
   const candidates: Array<{ id: string; name: string; email: string; role: string; roleDefinition?: any }> = [];
 
   if (isExecutive) {
-    // 3. CEO LEAVE REQUEST
-    // When the CEO submits a leave request:
-    // - Do not send a notification to the CEO themselves.
-    // - Do not assume another executive role exists.
-    // - Follow the configured approval workflow for determining whether another authorized approver should receive a notification.
     const approver = await getLeaveApprover(requester.id);
     if (approver && approver.id !== requester.id) {
       candidates.push(approver);
     }
   } else if (isCTO) {
-    // 2. CTO LEAVE REQUEST
-    // When the CTO submits a leave request:
-    // - Send an email notification to the CEO only.
-    // - Do not send a notification to the requesting CTO.
-    // - Do not send a duplicate notification to the CTO.
     const ceoUsers = await prisma.user.findMany({
       where: {
+        companyId,
+        deletedAt: null,
         id: { not: requester.id },
         isSignupCompleted: true,
         OR: [
-          { roleDefinition: { isExecutive: true, isActive: true } },
-          { roleDefinition: { rank: 1, isActive: true } },
-          { role: 'CEO' },
+          { roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false } },
+          { roleDefinition: { rank: 1, isActive: true, isSuperAdmin: false } },
         ],
       },
       include: { roleDefinition: true },
     });
     candidates.push(...ceoUsers);
   } else {
-    // 1. EMPLOYEE OR INTERN LEAVE REQUEST
-    // When an employee or intern successfully submits a leave request:
-    // - Send an email notification to the CTO.
-    // - Send an email notification to the CEO.
-
-    // Resolve CTO(s) dynamically through role hierarchy
     const ctoUsers = await prisma.user.findMany({
       where: {
+        companyId,
+        deletedAt: null,
         id: { not: requester.id },
         isSignupCompleted: true,
-        OR: [
-          { roleDefinition: { rank: 2, isActive: true } },
-          { roleDefinition: { name: { equals: 'CTO', mode: 'insensitive' }, isActive: true } },
-          { role: 'CTO' },
-          { role: 'ProjectOwner' },
-        ],
+        roleDefinition: { rank: 2, isActive: true, isSuperAdmin: false },
       },
       include: { roleDefinition: true },
     });
 
-    // Resolve CEO(s) dynamically through role hierarchy
     const ceoUsers = await prisma.user.findMany({
       where: {
+        companyId,
+        deletedAt: null,
         id: { not: requester.id },
         isSignupCompleted: true,
         OR: [
-          { roleDefinition: { isExecutive: true, isActive: true } },
-          { roleDefinition: { rank: 1, isActive: true } },
-          { role: 'CEO' },
+          { roleDefinition: { isExecutive: true, isActive: true, isSuperAdmin: false } },
+          { roleDefinition: { rank: 1, isActive: true, isSuperAdmin: false } },
         ],
       },
       include: { roleDefinition: true },
@@ -821,8 +811,13 @@ export function canWithdrawLeaveRequest(
  * Returns user IDs whose leave requests the current user is authorized to manage or view.
  */
 export async function getVisibleLeaveUserIds(ctx: UserHierarchyContext): Promise<string[]> {
+  if (!ctx.companyId) return [ctx.userId];
+
   if (ctx.isExecutive) {
-    const allUsers = await prisma.user.findMany({ select: { id: true } });
+    const allUsers = await prisma.user.findMany({
+      where: { companyId: ctx.companyId, deletedAt: null },
+      select: { id: true },
+    });
     return allUsers.map((u) => u.id);
   }
 

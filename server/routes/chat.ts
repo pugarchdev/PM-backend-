@@ -4,19 +4,28 @@ import { AuthRequest, requireAuth } from '../auth.js';
 import { emitToProject, emitToUser } from '../socket.js';
 import { createNotification } from '../services/notificationService.js';
 import { getUserHierarchyContext, canViewProject } from '../services/authorizationService.js';
+import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
+router.use(requireTenantContext);
 
-// Helper to verify user can access project chat
-export async function canAccessProjectChat(userId: string, _userRole: string, projectId: string): Promise<boolean> {
+// Helper to verify user can access project chat within the same tenant
+export async function canAccessProjectChat(userId: string, _userRole: string, projectId: string, companyId?: number): Promise<boolean> {
+  if (companyId) {
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId },
+      select: { id: true },
+    });
+    if (!project) return false;
+  }
   const ctx = await getUserHierarchyContext(userId);
   return canViewProject(ctx, projectId);
 }
 
 // Helper to get all project members
-async function getProjectMembersList(projectId: string) {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
+async function getProjectMembersList(projectId: string, companyId?: number) {
+  const project = await prisma.project.findFirst({
+    where: companyId ? { id: projectId, companyId } : { id: projectId },
     include: {
       owner: { select: { id: true, name: true, role: true, avatarUrl: true, department: true, email: true } },
       memberships: {
@@ -77,12 +86,12 @@ router.get('/projects/:id/chat/conversations', requireAuth, async (req: AuthRequ
     const { id: projectId } = req.params;
     const user = req.user!;
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
     }
 
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId!);
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -191,13 +200,13 @@ router.get('/projects/:id/chat/conversations/:conversationId/messages', requireA
     const { id: projectId, conversationId } = req.params;
     const user = req.user!;
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
     }
 
-    const conversation = await prisma.chatConversation.findUnique({
-      where: { id: conversationId },
+    const conversation = await prisma.chatConversation.findFirst({
+      where: { id: conversationId, project: { companyId: req.tenantId! } },
       include: {
         user1: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
         user2: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
@@ -230,7 +239,7 @@ router.get('/projects/:id/chat/conversations/:conversationId/messages', requireA
       },
     });
 
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId!);
 
     // Update read state automatically
     await prisma.chatReadState.upsert({
@@ -274,13 +283,13 @@ router.post('/projects/:id/chat/conversations/:conversationId/messages', require
       return res.status(400).json({ error: 'Message body cannot be empty' });
     }
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot send messages.' });
     }
 
-    const conversation = await prisma.chatConversation.findUnique({
-      where: { id: conversationId },
+    const conversation = await prisma.chatConversation.findFirst({
+      where: { id: conversationId, project: { companyId: req.tenantId! } },
       include: {
         user1: { select: { id: true, name: true, role: true, avatarUrl: true } },
         user2: { select: { id: true, name: true, role: true, avatarUrl: true } },
@@ -299,7 +308,7 @@ router.post('/projects/:id/chat/conversations/:conversationId/messages', require
       }
     }
 
-    const { members } = await getProjectMembersList(projectId);
+    const { members } = await getProjectMembersList(projectId, req.tenantId!);
 
     // Collect all candidates for @mentions
     const candidateUsers = new Map<string, { id: string; name: string }>();
@@ -365,6 +374,7 @@ router.post('/projects/:id/chat/conversations/:conversationId/messages', require
       for (const mentionedId of mentionedUserIds) {
         if (mentionedId !== user.id) {
           await createNotification({
+            companyId: req.tenantId!,
             userId: mentionedId,
             projectId,
             title: `Mentioned in ${conversation.project.name}`,
@@ -383,6 +393,7 @@ router.post('/projects/:id/chat/conversations/:conversationId/messages', require
 
       // Send private notification to recipient
       await createNotification({
+        companyId: req.tenantId!,
         userId: recipientId,
         projectId,
         title: `Direct message from ${user.name} (${conversation.project.name})`,
@@ -415,21 +426,21 @@ router.post('/projects/:id/chat/direct', requireAuth, async (req: AuthRequest, r
       return res.status(400).json({ error: 'Cannot start a direct message conversation with yourself' });
     }
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not authorized for this project' });
     }
 
-    // Verify recipient user existence and access
-    const recipientUser = await prisma.user.findUnique({
-      where: { id: recipientId },
+    // Verify recipient user existence and access within same company
+    const recipientUser = await prisma.user.findFirst({
+      where: { id: recipientId, companyId: req.tenantId!, deletedAt: null },
       select: { id: true, name: true, role: true, avatarUrl: true, department: true },
     });
     if (!recipientUser) {
       return res.status(404).json({ error: 'Target member not found' });
     }
 
-    const recipientHasAccess = await canAccessProjectChat(recipientId, recipientUser.role, projectId);
+    const recipientHasAccess = await canAccessProjectChat(recipientId, recipientUser.role, projectId, req.tenantId!);
     if (!recipientHasAccess) {
       return res.status(403).json({ error: 'Target member does not have access to this project' });
     }
@@ -458,7 +469,7 @@ router.post('/projects/:id/chat/conversations/:conversationId/read', requireAuth
     const { id: projectId, conversationId } = req.params;
     const user = req.user!;
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
     }
@@ -490,15 +501,15 @@ router.get('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Resp
     const user = req.user!;
     const conversationIdQuery = req.query.conversationId as string | undefined;
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
     }
 
     let conversation: any;
     if (conversationIdQuery) {
-      conversation = await prisma.chatConversation.findUnique({
-        where: { id: conversationIdQuery },
+      conversation = await prisma.chatConversation.findFirst({
+        where: { id: conversationIdQuery, project: { companyId: req.tenantId! } },
         include: {
           user1: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
           user2: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
@@ -529,7 +540,7 @@ router.get('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Resp
       },
     });
 
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId!);
 
     // Update read state automatically
     await prisma.chatReadState.upsert({
@@ -564,15 +575,15 @@ router.post('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Res
       return res.status(400).json({ error: 'Message body cannot be empty' });
     }
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot send messages.' });
     }
 
     let conversation: any;
     if (explicitConvId) {
-      conversation = await prisma.chatConversation.findUnique({
-        where: { id: explicitConvId },
+      conversation = await prisma.chatConversation.findFirst({
+        where: { id: explicitConvId, project: { companyId: req.tenantId! } },
         include: { project: { select: { id: true, name: true } } },
       });
       if (!conversation || conversation.projectId !== projectId) {
@@ -585,7 +596,7 @@ router.post('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Res
       conversation = await getOrCreateGroupConversation(projectId);
     }
 
-    const { project, members } = await getProjectMembersList(projectId);
+    const { project, members } = await getProjectMembersList(projectId, req.tenantId!);
     if (!project) return res.status(404).json({ error: 'Project not found' });
 
     // Collect candidates for @mentions
@@ -646,6 +657,7 @@ router.post('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Res
       for (const mentionedId of mentionedUserIds) {
         if (mentionedId !== user.id) {
           await createNotification({
+            companyId: req.tenantId!,
             userId: mentionedId,
             projectId,
             title: `Mentioned in ${project.name}`,
@@ -662,6 +674,7 @@ router.post('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Res
       emitToUser(user.id, 'chat:message', payload);
 
       await createNotification({
+        companyId: req.tenantId!,
         userId: recipientId,
         projectId,
         title: `Direct message from ${user.name} (${project.name})`,
@@ -685,7 +698,7 @@ router.post('/projects/:id/chat/read', requireAuth, async (req: AuthRequest, res
     const { id: projectId } = req.params;
     const user = req.user!;
 
-    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId);
+    const hasAccess = await canAccessProjectChat(user.id, user.role, projectId, req.tenantId!);
     if (!hasAccess) {
       return res.status(403).json({ error: 'You are not a member of this project and cannot access this chat.' });
     }
@@ -711,9 +724,9 @@ router.get('/chat/unread-counts', requireAuth, async (req: AuthRequest, res: Res
     const ctx = await getUserHierarchyContext(user.id);
 
     const projects = await prisma.project.findMany({
-      where: ctx.isExecutive ? {} : {
-        id: { in: ctx.authorizedProjectIds },
-      },
+      where: ctx.isExecutive
+        ? { companyId: req.tenantId! }
+        : { companyId: req.tenantId!, id: { in: ctx.authorizedProjectIds } },
       select: { id: true },
     });
 
