@@ -3,7 +3,12 @@ import multer from 'multer';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
 import { IssueCreateSchema, IssueUpdateSchema } from '../../lib/validators.js';
-import { getUserHierarchyContext, canViewProject, canManageIssue } from '../services/authorizationService.js';
+import {
+  getUserHierarchyContext,
+  canViewProject,
+  canManageIssue,
+  buildTaskVisibilityWhere,
+} from '../services/authorizationService.js';
 import { createNotification } from '../services/notificationService.js';
 import {
   validateEvidenceFile,
@@ -340,7 +345,7 @@ router.post('/', requireAuth, fileUploadLimiter, upload.array('evidence', MAX_EV
 
     if (validation.data.taskId) {
       const targetTask = await prisma.task.findFirst({
-        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        where: { id: validation.data.taskId, ...buildTaskVisibilityWhere(companyId, user.id), phase: { projectId: project.id } },
         select: { id: true },
       });
       if (!targetTask) {

@@ -105,7 +105,7 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
           mimeType: true,
           uploadedBy: true,
           comment: true,
-          createdAt: true,
+          uploadedAt: true,
           uploader: { select: { id: true, name: true } },
         },
       },
@@ -179,7 +179,7 @@ router.post(
 
       // Check max size
       if (file.size > MAX_FILE_SIZE_BYTES) {
-        return res.status(400).json({ error: 'File exceeds the maximum allowed size of 25 MB.' });
+        return res.status(400).json({ error: 'File exceeds the maximum allowed size of 10 MB.' });
       }
 
       // Validate file extension and magic bytes
@@ -272,7 +272,7 @@ router.post(
       }
 
       if (file.size > MAX_FILE_SIZE_BYTES) {
-        return res.status(400).json({ error: 'File exceeds the maximum allowed size of 25 MB.' });
+        return res.status(400).json({ error: 'File exceeds the maximum allowed size of 10 MB.' });
       }
 
       const validation = validateFileType(file.originalname, file.buffer);

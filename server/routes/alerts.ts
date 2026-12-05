@@ -3,7 +3,11 @@ import { prisma } from '../../lib/prisma.js';
 import { AuthRequest } from '../auth.js';
 import { requireTenantContext } from '../middleware/tenant.js';
 
-import { getUserHierarchyContext, getVisibleWorkloadUserIds } from '../services/authorizationService.js';
+import {
+  getUserHierarchyContext,
+  getVisibleWorkloadUserIds,
+  buildTaskVisibilityWhere,
+} from '../services/authorizationService.js';
 import {
   calculateProgress,
   calculatePlanPercentage,
@@ -79,7 +83,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
             mandatory: true,
             checkedAt: null,
             task: {
-              companyId,
+              ...buildTaskVisibilityWhere(companyId, user.id),
               assigneeId: user.id,
               state: { not: 'Completed' },
             },
@@ -110,6 +114,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
               orderBy: { order: 'asc' },
               include: {
                 tasks: {
+                  where: buildTaskVisibilityWhere(companyId, user.id),
                   select: {
                     id: true,
                     title: true,
@@ -597,7 +602,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
       }),
       prisma.task.count({
         where: {
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           hasRiskFlag: true,
           phase: { projectId: { in: visibleProjectIds } },
           state: { not: 'Completed' },
@@ -605,7 +610,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
       }),
       prisma.task.count({
         where: {
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           state: 'Blocked',
           phase: { projectId: { in: visibleProjectIds } },
         },
@@ -615,7 +620,7 @@ router.get('/badges', async (req: AuthRequest, res: Response) => {
           mandatory: true,
           checkedAt: null,
           task: {
-            companyId,
+            ...buildTaskVisibilityWhere(companyId, user.id),
             assigneeId: user.id,
             state: { not: 'Completed' },
           },

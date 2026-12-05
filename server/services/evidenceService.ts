@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { uploadToS3, getFromS3, deleteFromS3 } from './s3Service.js';
 
-export const MAX_EVIDENCE_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_EVIDENCE_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 export const MAX_EVIDENCE_ATTACHMENTS = 10;
 
 export const ALLOWED_IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp']);
@@ -155,7 +155,7 @@ export function validateEvidenceFile(file: Express.Multer.File): EvidenceValidat
     const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
     return {
       valid: false,
-      error: `File "${file.originalname}" (${sizeMb} MB) exceeds the maximum allowed size of 15 MB.`,
+      error: `File "${file.originalname}" (${sizeMb} MB) exceeds the maximum allowed size of 5 MB.`,
       extension: '',
       mimeType: '',
       fileType: 'DOCUMENT',

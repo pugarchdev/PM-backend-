@@ -30,6 +30,7 @@ export const TaskCreateSchema = z
     frequency: TaskFrequencySchema.optional().default('ONE_TIME'),
     dailyHours: z.number().min(0.5).max(24).nullable().optional(),
     dependsOn: z.string().nullable().optional(),
+    isPrivate: z.boolean().optional().default(false),
   })
   .refine(
     (data) => {
@@ -68,6 +69,7 @@ export const TaskUpdateSchema = z
     dependsOn: z.string().nullable().optional(),
     hasRiskFlag: z.boolean().optional(),
     riskFlagReason: z.string().nullable().optional(),
+    isPrivate: z.boolean().optional(),
   })
   .refine(
     (data) => {
@@ -102,6 +104,7 @@ export const BulkTaskItemSchema = z.object({
   frequency: TaskFrequencySchema.optional().default('ONCE'),
   dailyHours: z.number().min(0.5).max(24).nullable().optional(),
   dependsOn: z.string().nullable().optional(),
+  isPrivate: z.boolean().optional().default(false),
 });
 
 export const BulkTaskCreateSchema = z.object({

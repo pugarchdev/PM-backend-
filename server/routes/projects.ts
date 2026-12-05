@@ -22,6 +22,7 @@ import {
   canManageProject,
   canAddProjectMember,
   canAccessBudget,
+  buildTaskVisibilityWhere,
 } from '../services/authorizationService.js';
 import { addAutoJoinRoleUsersToProject, getUserPermissionKeys, hasPermission } from '../services/permissionService.js';
 import { createNotification } from '../services/notificationService.js';
@@ -212,6 +213,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
             plannedEnd: true,
             order: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId!, user.id),
               select: {
                 id: true,
                 state: true,
@@ -582,6 +584,7 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
           orderBy: { order: 'asc' },
           include: {
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId!, user.id),
               include: {
                 assignee: {
                   select: {
@@ -688,6 +691,7 @@ router.get('/:id/summary', requireAuth, async (req: AuthRequest, res: Response) 
             plannedStart: true,
             plannedEnd: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId!, user.id),
               select: {
                 id: true,
                 state: true,
@@ -947,6 +951,7 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
           orderBy: { order: 'asc' },
           include: {
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId!, user.id),
               include: {
                 assignee: { select: { id: true, name: true, avatarUrl: true } },
                 qualityChecks: true,

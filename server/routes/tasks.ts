@@ -9,6 +9,8 @@ import {
   canUpdateTask,
   canDeleteTask,
   canAssignProjectTasks,
+  buildTaskVisibilityWhere,
+  canAccessPrivateTask,
 } from '../services/authorizationService.js';
 import { createNotification } from '../services/notificationService.js';
 import { sendTaskAssignmentEmail } from '../services/emailService.js';
@@ -75,6 +77,7 @@ const taskListSelect = {
   state: true,
   dependsOn: true,
   isBaselined: true,
+  isPrivate: true,
   hasRiskFlag: true,
   riskFlagReason: true,
   createdAt: true,
@@ -124,7 +127,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, phaseId, assigneeId, scope, state, priority, hasRiskFlag, search, sortBy, sortOrder } = req.query;
 
-    const where: any = { companyId: req.tenantId! };
+    const where: any = { AND: [buildTaskVisibilityWhere(req.tenantId!, user.id)] };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -229,7 +232,7 @@ router.get('/summary', async (req: AuthRequest, res: Response) => {
     const ctx = await getUserHierarchyContext(user.id);
     const { projectId, assigneeId, scope } = req.query;
 
-    const where: any = { companyId: req.tenantId! };
+    const where: any = { ...buildTaskVisibilityWhere(req.tenantId!, user.id) };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
@@ -323,6 +326,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
         phaseId: true,
         title: true,
         assigneeId: true,
+        createdById: true,
         priority: true,
         plannedStart: true,
         plannedEnd: true,
@@ -331,6 +335,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
         state: true,
         dependsOn: true,
         isBaselined: true,
+        isPrivate: true,
         hasRiskFlag: true,
         riskFlagReason: true,
         createdAt: true,
@@ -390,7 +395,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
       },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -456,8 +461,11 @@ router.post('/', async (req: AuthRequest, res: Response) => {
           : [];
     const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
 
+    const isPrivate = Boolean(validation.data.isPrivate);
     let targetAssigneeIds: (string | null)[];
-    if (!canAssignOthers) {
+    if (isPrivate) {
+      targetAssigneeIds = [ctx.userId];
+    } else if (!canAssignOthers) {
       if (dedupedIds.some((id) => id !== ctx.userId) || dedupedIds.length > 1) {
         return res.status(403).json({ error: 'You can only create tasks assigned to yourself' });
       }
@@ -528,7 +536,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       const depTask = await prisma.task.findFirst({
         where: {
           id: validation.data.dependsOn,
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           phase: { projectId: phase.projectId },
         },
         select: { id: true },
@@ -557,6 +565,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
             dailyHours,
             dependsOn: validation.data.dependsOn || null,
             isBaselined: !isPostBaseline,
+            isPrivate,
             state: 'Not started',
           },
           include: {
@@ -567,7 +576,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
         });
         created.push(t);
 
-        if (isPostBaseline) {
+        if (isPostBaseline && !isPrivate) {
           await tx.changeLogEntry.create({
             data: {
               projectId: phase.projectId,
@@ -608,7 +617,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     });
 
     // Post-transaction notifications & email (awaited before response for serverless compatibility)
-    const assignedTasks = createdTasks.filter((t) => t.assigneeId && t.assigneeId !== ctx.userId);
+    const assignedTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId && t.assigneeId !== ctx.userId);
     for (const t of assignedTasks) {
       try {
         await createNotification({
@@ -641,8 +650,8 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Self-task notification to higher-ranked project members (no email)
-    const selfTasks = createdTasks.filter((t) => t.assigneeId === ctx.userId);
+    // Self-task notification to higher-ranked project members (no email; never for private tasks)
+    const selfTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId === ctx.userId);
     if (selfTasks.length > 0) {
       try {
         const [memberships, projectOwner] = await Promise.all([
@@ -720,7 +729,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -782,7 +791,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       const depTask = await prisma.task.findFirst({
         where: {
           id: depId,
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           phase: { projectId: effectiveProjectId },
         },
         select: { id: true },
@@ -793,7 +802,18 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       data.dependsOn = depId;
     }
 
-    if (incomingAssigneeIds !== undefined) {
+    if (data.isPrivate !== undefined && data.isPrivate !== task.isPrivate) {
+      if (task.createdById !== user.id) {
+        return res.status(403).json({ error: 'Forbidden: Only the task creator can change private visibility.' });
+      }
+      if (data.isPrivate === true) {
+        data.assigneeId = user.id;
+      }
+    } else if (task.isPrivate && (data.assigneeId !== undefined || incomingAssigneeIds !== undefined)) {
+      data.assigneeId = user.id;
+    }
+
+    if (incomingAssigneeIds !== undefined && !data.isPrivate && !task.isPrivate) {
       data.assigneeId = incomingAssigneeIds.length > 0 ? incomingAssigneeIds[0] : null;
     }
 
@@ -841,8 +861,10 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const allTargetAssigneeIds =
-      incomingAssigneeIds && incomingAssigneeIds.length > 0
+    const effectiveIsPrivate = data.isPrivate !== undefined ? Boolean(data.isPrivate) : task.isPrivate;
+    const allTargetAssigneeIds = effectiveIsPrivate
+      ? [user.id]
+      : incomingAssigneeIds && incomingAssigneeIds.length > 0
         ? incomingAssigneeIds
         : data.assigneeId
           ? [data.assigneeId]
@@ -1010,7 +1032,7 @@ router.post('/:id/state', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -1059,7 +1081,7 @@ router.post('/:id/daily-toggle', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -1146,7 +1168,7 @@ router.post('/:id/risk-flag', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -1216,7 +1238,7 @@ router.delete('/:id/risk-flag', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -1262,7 +1284,7 @@ router.post('/:id/quality-checks', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -1347,7 +1369,7 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
       include: { phase: { include: { project: true } } },
     });
 
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: 'Task not found' });
     }
 
@@ -1369,9 +1391,9 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
       where: { taskId: task.id },
     });
 
-    // If project is baselined or task was baselined, record in Change Log
+    // If project is baselined or task was baselined, record in Change Log (never for private tasks)
     const isProjectBaselined = !!task.phase.project.baselineId;
-    if (isProjectBaselined || task.isBaselined) {
+    if ((isProjectBaselined || task.isBaselined) && !task.isPrivate) {
       await prisma.changeLogEntry.create({
         data: {
           projectId: task.phase.projectId,
@@ -1504,6 +1526,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       frequency: 'ONE_TIME' | 'DAILY' | 'WEEKLY';
       dailyHours: number | null;
       dependsOn: string | null;
+      isPrivate: boolean;
       targetAssigneeIds: (string | null)[];
     }
 
@@ -1545,8 +1568,11 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
             : [];
       const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
 
+      const isPrivate = Boolean(item.isPrivate);
       let targetAssigneeIds: (string | null)[];
-      if (!canAssignOthers) {
+      if (isPrivate) {
+        targetAssigneeIds = [ctx.userId];
+      } else if (!canAssignOthers) {
         if (dedupedIds.some((id) => id !== ctx.userId) || dedupedIds.length > 1) {
           rowErrors.push({
             rowIndex: i,
@@ -1608,6 +1634,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
         frequency,
         dailyHours,
         dependsOn: item.dependsOn || null,
+        isPrivate,
         targetAssigneeIds,
       });
     }
@@ -1623,7 +1650,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       const validDeps = await prisma.task.findMany({
         where: {
           id: { in: requestedDepIds },
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           phase: { projectId: phase.projectId },
         },
         select: { id: true },
@@ -1686,6 +1713,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
               dailyHours: row.dailyHours,
               dependsOn: row.dependsOn,
               isBaselined: !isPostBaseline,
+              isPrivate: row.isPrivate,
               state: 'Not started',
             },
             include: {
@@ -1695,7 +1723,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
           });
           created.push(t);
 
-          if (isPostBaseline) {
+          if (isPostBaseline && !row.isPrivate) {
             await tx.changeLogEntry.create({
               data: {
                 projectId: phase.projectId,
@@ -1737,7 +1765,7 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
     });
 
     // Post-transaction assignment notifications & emails
-    const assignedTasks = createdTasks.filter((t) => t.assigneeId && t.assigneeId !== ctx.userId);
+    const assignedTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId && t.assigneeId !== ctx.userId);
     for (const t of assignedTasks) {
       try {
         await createNotification({

@@ -275,6 +275,7 @@ model Task {
   state          String         @default("Not started")
   dependsOn      String?
   isBaselined    Boolean        @default(false)
+  isPrivate      Boolean        @default(false)
   hasRiskFlag    Boolean        @default(false)
   riskFlagReason String?
   createdAt      DateTime       @default(now())
@@ -289,6 +290,7 @@ model Task {
 
   @@index([companyId])
   @@index([companyId, assigneeId])
+  @@index([companyId, isPrivate, createdById])
   @@index([companyId, state])
   @@index([phaseId])
   @@index([assigneeId])

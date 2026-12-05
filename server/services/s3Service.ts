@@ -3,7 +3,7 @@ import path from 'path';
 import { v2 as cloudinary } from 'cloudinary';
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 
-export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export const ALLOWED_EXTENSIONS = new Set(['pdf', 'xlsx', 'docx', 'dwg', 'png', 'jpg', 'jpeg']);
 

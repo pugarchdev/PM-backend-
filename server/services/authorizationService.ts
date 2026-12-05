@@ -317,15 +317,46 @@ export function canAccessBudget(
 }
 
 /**
+ * Builds a Prisma where clause enforcing multi-tenant isolation AND strict
+ * private-task visibility (private tasks are only visible to their creator).
+ */
+export function buildTaskVisibilityWhere(companyId: number, userId: string) {
+  return {
+    companyId,
+    OR: [
+      { isPrivate: false },
+      { isPrivate: true, createdById: userId },
+    ],
+  };
+}
+
+/**
+ * Checks whether a task is accessible to a given user under private-task rules.
+ */
+export function canAccessPrivateTask(
+  task: { isPrivate?: boolean | null; createdById?: string | null },
+  userId: string
+): boolean {
+  if (!task.isPrivate) return true;
+  return Boolean(task.createdById && task.createdById === userId);
+}
+
+/**
  * Checks whether user can view a given task
  */
 export function canViewTask(
   ctx: UserHierarchyContext,
   task: {
+    isPrivate?: boolean | null;
+    createdById?: string | null;
     assigneeId: string | null;
     phase?: { projectId: string; project?: { ownerId: string } } | null;
   }
 ): boolean {
+  if (task.isPrivate) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
+
   if (ctx.isExecutive) return true;
 
   const projectId = task.phase?.projectId;
@@ -352,10 +383,16 @@ export function canViewTask(
 export function canUpdateTask(
   ctx: UserHierarchyContext,
   task: {
+    isPrivate?: boolean | null;
+    createdById?: string | null;
     assigneeId: string | null;
     phase?: { projectId: string; project?: { ownerId: string } } | null;
   }
 ): boolean {
+  if (task.isPrivate) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
+
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
 
   // User can update their own assigned task
@@ -382,8 +419,16 @@ export function canUpdateTask(
  */
 export function canDeleteTask(
   ctx: UserHierarchyContext,
-  task: { phase?: { project?: { ownerId: string } } | null }
+  task: {
+    isPrivate?: boolean | null;
+    createdById?: string | null;
+    phase?: { project?: { ownerId: string } } | null;
+  }
 ): boolean {
+  if (task.isPrivate) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
+
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
   return task.phase?.project?.ownerId === ctx.userId;
 }

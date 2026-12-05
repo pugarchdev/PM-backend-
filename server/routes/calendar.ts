@@ -8,7 +8,11 @@ import { emitToUser } from '../socket.js';
 const router = Router();
 router.use(requireTenantContext);
 
-import { getUserHierarchyContext, canManageCompanyCalendar } from '../services/authorizationService.js';
+import {
+  getUserHierarchyContext,
+  canManageCompanyCalendar,
+  buildTaskVisibilityWhere,
+} from '../services/authorizationService.js';
 import { processDueReminders } from '../services/reminderService.js';
 
 const CompanyCalendarEventCreateSchema = z
@@ -61,7 +65,7 @@ export async function getCalendarEvents(
     // 1. Personal Tasks (strictly assigned to authenticated user)
     prisma.task.findMany({
       where: {
-        ...companyFilter,
+        AND: [buildTaskVisibilityWhere(companyId, user.id)],
         assigneeId: user.id,
         OR: [
           { plannedStart: { lte: endDate }, plannedEnd: { gte: startDate } },
@@ -243,7 +247,7 @@ router.get('/today', async (req: AuthRequest, res: Response) => {
     // Strict personal filter: ONLY active (not completed) tasks assigned to current user starting or ending today
     const tasks = await prisma.task.findMany({
       where: {
-        companyId: req.tenantId!,
+        AND: [buildTaskVisibilityWhere(req.tenantId!, user.id)],
         assigneeId: user.id,
         phase: {
           projectId: { in: visibleProjectIds },

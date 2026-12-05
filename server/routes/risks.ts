@@ -3,7 +3,11 @@ import { prisma } from '../../lib/prisma.js';
 import { AuthRequest } from '../auth.js';
 import { requireTenantContext } from '../middleware/tenant.js';
 import { RiskCreateSchema, RiskUpdateSchema } from '../../lib/validators.js';
-import { getUserHierarchyContext, canViewProject } from '../services/authorizationService.js';
+import {
+  getUserHierarchyContext,
+  canViewProject,
+  buildTaskVisibilityWhere,
+} from '../services/authorizationService.js';
 
 const router = Router();
 router.use(requireTenantContext);
@@ -230,7 +234,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
 
     if (validation.data.taskId) {
       const targetTask = await prisma.task.findFirst({
-        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        where: { id: validation.data.taskId, ...buildTaskVisibilityWhere(companyId, user.id), phase: { projectId: project.id } },
         select: { id: true },
       });
       if (!targetTask) {

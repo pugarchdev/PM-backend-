@@ -108,7 +108,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
     }
 
     const companyId = req.tenantId!;
-    const [totalUsers, activeUsers, pendingUsers, deletedUsers, departmentGroups] = await Promise.all([
+    const [totalUsers, activeUsers, pendingUsers, deletedUsers, departmentGroups, companyRecord] = await Promise.all([
       prisma.user.count({ where: { companyId, deletedAt: null } }),
       prisma.user.count({ where: { companyId, isSignupCompleted: true, deletedAt: null } }),
       prisma.user.count({ where: { companyId, isSignupCompleted: false, deletedAt: null } }),
@@ -118,6 +118,10 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
         where: { companyId, deletedAt: null },
         _count: { id: true },
       }),
+      prisma.company.findUnique({
+        where: { id: companyId },
+        select: { maxUsers: true },
+      }),
     ]);
 
     res.json({
@@ -125,6 +129,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
       activeUsers,
       pendingUsers,
       deletedUsers,
+      maxUsers: companyRecord?.maxUsers ?? null,
       departmentCounts: departmentGroups.map((d) => ({
         department: d.department || 'Unassigned',
         count: d._count.id,

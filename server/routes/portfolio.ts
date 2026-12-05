@@ -8,7 +8,7 @@ import {
   calculateBudgetHealth,
 } from '../../lib/calculations.js';
 
-import { getUserHierarchyContext } from '../services/authorizationService.js';
+import { getUserHierarchyContext, buildTaskVisibilityWhere } from '../services/authorizationService.js';
 import { requireTenantContext } from '../middleware/tenant.js';
 
 const router = Router();
@@ -47,6 +47,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
             plannedEnd: true,
             order: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId!, user.id),
               select: {
                 state: true,
                 plannedHours: true,
@@ -167,6 +168,7 @@ router.get(['/', '/ceo'], requireAuth, async (req: AuthRequest, res: Response) =
             plannedEnd: true,
             order: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId!, user.id),
               select: {
                 state: true,
                 plannedHours: true,

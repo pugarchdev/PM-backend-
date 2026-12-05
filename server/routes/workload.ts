@@ -7,6 +7,7 @@ import {
   getUserHierarchyContext,
   getVisibleWorkloadUserIds,
   canManageProject,
+  buildTaskVisibilityWhere,
 } from '../services/authorizationService.js';
 
 const router = Router();
@@ -53,7 +54,7 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
           },
           tasks: {
             where: {
-              companyId,
+              ...buildTaskVisibilityWhere(companyId, user.id),
               state: { not: 'Completed' },
               ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }),
             },
@@ -211,7 +212,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
           },
           tasks: {
             where: {
-              companyId,
+              ...buildTaskVisibilityWhere(companyId, user.id),
               state: { not: 'Completed' },
               ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }),
             },
