@@ -1,5 +1,6 @@
 import { prisma } from '../../lib/prisma.js';
 import { emitToUser } from '../socket.js';
+import { sendPushToUser } from './pushService.js';
 
 export type NotificationType =
   | 'chat_mention'
@@ -74,6 +75,18 @@ export async function createNotification(params: CreateNotificationParams) {
 
     // Real-time broadcast to user's private socket room
     emitToUser(params.userId, 'notification:new', notification);
+
+    // Background Web Push delivery (non-blocking; ignores missing VAPID or unsubscribed users)
+    if (isPush) {
+      void sendPushToUser({
+        companyId: resolvedCompanyId,
+        userId: params.userId,
+        title: params.title,
+        body: params.message,
+        url: params.linkUrl || '/dashboard',
+        tag: `${params.type}:${notification.id}`,
+      });
+    }
 
     return notification;
   } catch (error) {

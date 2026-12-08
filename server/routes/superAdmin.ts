@@ -13,6 +13,7 @@ import {
 } from '../auth.js';
 import { requireSuperAdmin } from '../middleware/tenant.js';
 import { provisionDefaultCompanyRoles } from '../services/companyProvisioner.js';
+import { removeCompanyPushSubscriptions } from '../services/pushService.js';
 
 const router = Router();
 
@@ -380,6 +381,10 @@ router.patch('/companies/:companyId', async (req: AuthRequest, res: Response) =>
       where: { id: companyId },
       data: updatePayload,
     });
+
+    if (data.status === 'SUSPENDED' && existing.status !== 'SUSPENDED') {
+      await removeCompanyPushSubscriptions(companyId);
+    }
 
     if (
       (data.status !== undefined && data.status !== existing.status) ||

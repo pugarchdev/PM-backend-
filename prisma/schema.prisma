@@ -34,6 +34,7 @@ model Company {
   issues            Issue[]
   documents         Document[]
   allocations       Allocation[]
+  pushSubscriptions PushSubscription[]
 
   @@index([status])
 }
@@ -93,6 +94,7 @@ model User {
   permission                Permission?         @relation("UserPermission")
   updatedPermissions        Permission[]        @relation("UpdatedPermissions")
   experienceLetter          ExperienceLetter?
+  pushSubscriptions         PushSubscription[]
 
   @@unique([companyId, phone])
   @@unique([companyId, employeeId])
@@ -692,4 +694,21 @@ model ExperienceLetter {
 
   @@index([companyId])
   @@index([status])
+}
+
+model PushSubscription {
+  id        String   @id @default(cuid())
+  companyId Int
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, userId])
 }

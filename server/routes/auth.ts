@@ -1,5 +1,6 @@
 import { Router, Response } from "express";
 import { prisma } from "../../lib/prisma.js";
+import { removeUserPushSubscriptions } from "../services/pushService.js";
 import {
   AuthRequest,
   requireAuth,
@@ -1359,7 +1360,15 @@ router.post("/change-password", requireAuth, otpResetLimiter, async (req: AuthRe
 });
 
 // POST /api/auth/logout — Destroy session and clear cookie
-router.post("/logout", (req: AuthRequest, res: Response) => {
+router.post("/logout", async (req: AuthRequest, res: Response) => {
+  const endpoint = typeof req.body?.endpoint === "string" ? req.body.endpoint.trim() : "";
+  if (req.user?.id && req.user?.companyId && endpoint) {
+    await removeUserPushSubscriptions({
+      companyId: req.user.companyId,
+      userId: req.user.id,
+      endpoint,
+    });
+  }
   clearSessionCookies(res);
   res.json({ success: true, message: "Logged out successfully" });
 });

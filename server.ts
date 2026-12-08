@@ -30,6 +30,7 @@ import milestonesRouter from './server/routes/milestones.js';
 import alertsRouter from './server/routes/alerts.js';
 import workloadRouter from './server/routes/workload.js';
 import notificationsRouter from './server/routes/notifications.js';
+import pushRouter from './server/routes/push.js';
 import chatRouter from './server/routes/chat.js';
 import approvalsRouter from './server/routes/approvals.js';
 import baselinesRouter from './server/routes/baselines.js';
@@ -199,6 +200,7 @@ app.use('/api/permissions', requireTenantContext, permissionsRouter);
 
 // Phase 2 Routers (Tenant-Scoped)
 app.use('/api/notifications', requireTenantContext, notificationsRouter);
+app.use('/api/push', requireTenantContext, pushRouter);
 app.use('/api', requireTenantContext, chatRouter);
 app.use('/api/approvals', requireTenantContext, approvalsRouter);
 app.use('/api/projects', requireTenantContext, baselinesRouter);

@@ -3,6 +3,7 @@ import multer from 'multer';
 import path from 'path';
 import ExcelJS from 'exceljs';
 import { prisma } from '../../lib/prisma.js';
+import { removeUserPushSubscriptions } from '../services/pushService.js';
 import {
   AuthRequest,
   requireAuth,
@@ -1551,6 +1552,10 @@ router.delete('/:id', requireAuth, requireCanManageUsers, async (req: AuthReques
 
     invalidateAuthUserCache(targetUser.id);
     clearUserHierarchyCache(targetUser.id);
+    await removeUserPushSubscriptions({
+      companyId: req.tenantId!,
+      userId: targetUser.id,
+    });
 
     res.json({
       message: 'User soft-deleted successfully',
@@ -1620,6 +1625,10 @@ router.patch('/:id/restore', requireAuth, requireCanManageUsers, async (req: Aut
 
     invalidateAuthUserCache(targetUser.id);
     clearUserHierarchyCache(targetUser.id);
+    await removeUserPushSubscriptions({
+      companyId: req.tenantId!,
+      userId: targetUser.id,
+    });
 
     res.json({
       message: 'User restored successfully',
