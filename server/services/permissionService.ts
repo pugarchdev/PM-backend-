@@ -62,14 +62,14 @@ export function isUnrestrictedUser(
 
 export const CANONICAL_PERMISSIONS = [
   {
-    key: 'add_project',
-    name: 'Add Project',
-    description: 'Can create new projects in the workspace',
+    key: "add_project",
+    name: "Add Project",
+    description: "Can create new projects in the workspace",
   },
   {
-    key: 'add_user',
-    name: 'Add User / Pre-Register',
-    description: 'Can pre-register and manage workspace users',
+    key: "add_user",
+    name: "Add User / Pre-Register",
+    description: "Can pre-register and manage workspace users",
   },
   {
     key: "add_project_member",
@@ -78,12 +78,12 @@ export const CANONICAL_PERMISSIONS = [
   },
 ] as const;
 
-const INTERNAL_ASSET_CONFIG_KEYS = ['letter_signature_key', 'letter_stamp_key'];
+const INTERNAL_ASSET_CONFIG_KEYS = ["letter_signature_key", "letter_stamp_key"];
 const syncedCompanyPermissions = new Set<number>();
 
 export async function ensureCompanyCanonicalPermissions(
   companyId: number,
-  dbClient: Pick<typeof prisma, 'configuration'> = prisma
+  dbClient: Pick<typeof prisma, "configuration"> = prisma,
 ): Promise<void> {
   if (!companyId) return;
   if (dbClient === prisma && syncedCompanyPermissions.has(companyId)) return;
@@ -99,7 +99,11 @@ export async function ensureCompanyCanonicalPermissions(
       syncedCompanyPermissions.add(companyId);
     }
   } catch (err) {
-    console.warn('[PermissionService] Failed to ensure canonical permissions for company:', companyId, err);
+    console.warn(
+      "[PermissionService] Failed to ensure canonical permissions for company:",
+      companyId,
+      err,
+    );
   }
 }
 
@@ -116,7 +120,7 @@ export async function getConfigurations(
       companyId,
       key: { notIn: INTERNAL_ASSET_CONFIG_KEYS },
     },
-    orderBy: { createdAt: 'asc' },
+    orderBy: { createdAt: "asc" },
     select: {
       id: true,
       name: true,
@@ -207,7 +211,8 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
     }),
   ]);
 
-  if (!userRow?.companyId || !permissionRow || !permissionRow.permissions) return [];
+  if (!userRow?.companyId || !permissionRow || !permissionRow.permissions)
+    return [];
   await ensureCompanyCanonicalPermissions(userRow.companyId);
 
   const configRows = await prisma.configuration.findMany({
