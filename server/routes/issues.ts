@@ -21,6 +21,7 @@ import {
 import { deleteFromS3 } from '../services/s3Service.js';
 import { requireTenantContext } from '../middleware/tenant.js';
 import { fileUploadLimiter } from '../utils/rateLimiters.js';
+import { buildIssuesWorkbook } from '../services/issueExportService.js';
 
 const router = Router();
 router.use(requireTenantContext);
@@ -150,68 +151,96 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+function buildIssueFilterWhere(
+  companyId: number,
+  ctx: Awaited<ReturnType<typeof getUserHierarchyContext>>,
+  query: AuthRequest['query'],
+  userId: string
+): { error?: string; status?: number; where?: any } {
+  const { projectId, subProjectId, assigneeId, assignedToMe, severity, state, search, fromDate, toDate } = query;
+  const where: any = { companyId };
+
+  if (projectId && projectId !== 'ALL') {
+    const pId = String(projectId);
+    if (!canViewProject(ctx, pId)) {
+      return { error: 'You do not have access to issues for this project.', status: 403 };
+    }
+    where.projectId = pId;
+  } else if (!ctx.isExecutive) {
+    where.projectId = { in: ctx.authorizedProjectIds };
+  }
+
+  if (severity && severity !== 'ALL') {
+    where.severity = String(severity);
+  }
+
+  if (subProjectId && subProjectId !== 'ALL') {
+    where.subProjectId = String(subProjectId);
+  }
+
+  if (assignedToMe === 'true') {
+    where.assigneeId = userId;
+  } else if (assigneeId && assigneeId !== 'ALL') {
+    where.assigneeId = String(assigneeId);
+  }
+
+  if (state && state !== 'ALL') {
+    const s = String(state);
+    if (s === 'OPEN' || s === 'Open') {
+      where.state = { not: 'Closed' };
+    } else if (s === 'CLOSED' || s === 'Closed') {
+      where.state = 'Closed';
+    } else {
+      where.state = s;
+    }
+  }
+
+  const createdAtFilter: { gte?: Date; lte?: Date } = {};
+  if (typeof fromDate === 'string' && fromDate.trim()) {
+    const parsedFrom = new Date(fromDate.trim());
+    if (!Number.isNaN(parsedFrom.getTime())) {
+      createdAtFilter.gte = parsedFrom;
+    }
+  }
+  if (typeof toDate === 'string' && toDate.trim()) {
+    const parsedTo = new Date(toDate.trim());
+    if (!Number.isNaN(parsedTo.getTime())) {
+      createdAtFilter.lte = parsedTo;
+    }
+  }
+  if (createdAtFilter.gte || createdAtFilter.lte) {
+    where.createdAt = createdAtFilter;
+  }
+
+  if (search && typeof search === 'string' && search.trim()) {
+    const term = search.trim();
+    where.OR = [
+      { title: { contains: term, mode: 'insensitive' } },
+      { detail: { contains: term, mode: 'insensitive' } },
+      { project: { name: { contains: term, mode: 'insensitive' } } },
+    ];
+  }
+
+  return { where };
+}
+
 // GET /api/issues - List issues across projects or by project
 router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
     const {
-      projectId,
-      subProjectId,
-      assigneeId,
-      severity,
-      state,
-      search,
       page,
       limit,
       sortBy = 'raisedAt',
       sortOrder = 'desc',
     } = req.query;
-    const where: any = { companyId: req.tenantId! };
 
-    if (projectId && projectId !== 'ALL') {
-      const pId = String(projectId);
-      if (!canViewProject(ctx, pId)) {
-        return res.status(403).json({ error: 'You do not have access to issues for this project.' });
-      }
-      where.projectId = pId;
-    } else {
-      if (!ctx.isExecutive) {
-        where.projectId = { in: ctx.authorizedProjectIds };
-      }
+    const filterResult = buildIssueFilterWhere(req.tenantId!, ctx, req.query, user.id);
+    if (filterResult.error) {
+      return res.status(filterResult.status || 403).json({ error: filterResult.error });
     }
-
-    if (severity && severity !== 'ALL') {
-      where.severity = String(severity);
-    }
-
-    if (subProjectId && subProjectId !== 'ALL') {
-      where.subProjectId = String(subProjectId);
-    }
-
-    if (assigneeId && assigneeId !== 'ALL') {
-      where.assigneeId = String(assigneeId);
-    }
-
-    if (state && state !== 'ALL') {
-      const s = String(state);
-      if (s === 'OPEN' || s === 'Open') {
-        where.state = { not: 'Closed' };
-      } else if (s === 'CLOSED' || s === 'Closed') {
-        where.state = 'Closed';
-      } else {
-        where.state = s;
-      }
-    }
-
-    if (search && typeof search === 'string' && search.trim()) {
-      const term = search.trim();
-      where.OR = [
-        { title: { contains: term, mode: 'insensitive' } },
-        { detail: { contains: term, mode: 'insensitive' } },
-        { project: { name: { contains: term, mode: 'insensitive' } } },
-      ];
-    }
+    const where = filterResult.where;
 
     const selectProjection = {
       id: true,
@@ -295,6 +324,95 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     console.error('Failed to fetch issues:', error);
     res.status(500).json({ error: 'Failed to fetch issues' });
+  }
+});
+
+// GET /api/issues/export - Export filtered issues & attachment links to .xlsx (placed before /:id)
+router.get('/export', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const ctx = await getUserHierarchyContext(user.id);
+
+    const filterResult = buildIssueFilterWhere(req.tenantId!, ctx, req.query, user.id);
+    if (filterResult.error) {
+      return res.status(filterResult.status || 403).json({ error: filterResult.error });
+    }
+
+    const exportWhere: any = { ...filterResult.where };
+    const rawIds = req.query.ids;
+    if (typeof rawIds === 'string' && rawIds.trim()) {
+      const parsedIds = Array.from(
+        new Set(
+          rawIds
+            .split(',')
+            .map((id) => id.trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 5000);
+      if (parsedIds.length > 0) {
+        exportWhere.id = { in: parsedIds };
+      }
+    }
+
+    const { sortBy = 'raisedAt', sortOrder = 'desc' } = req.query;
+    const validSortFields = ['raisedAt', 'severity', 'state', 'title'];
+    const field = validSortFields.includes(String(sortBy)) ? String(sortBy) : 'raisedAt';
+    const order = String(sortOrder).toLowerCase() === 'asc' ? 'asc' : 'desc';
+
+    const issues = await prisma.issue.findMany({
+      where: exportWhere,
+      select: {
+        id: true,
+        title: true,
+        detail: true,
+        stepsToReproduce: true,
+        state: true,
+        severity: true,
+        raisedAt: true,
+        closedAt: true,
+        reopenComment: true,
+        project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
+        raiser: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true } },
+        attachments: {
+          select: {
+            id: true,
+            fileName: true,
+            mimeType: true,
+            fileType: true,
+          },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+      orderBy: [{ [field]: order }],
+      take: 5000,
+    });
+
+    const baseUrl =
+      process.env.PUBLIC_API_URL ||
+      process.env.BACKEND_URL ||
+      `${req.protocol}://${req.get('host')}`;
+
+    const workbook = await buildIssuesWorkbook(issues, baseUrl);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="issues-export-${dateStamp}.xlsx"`
+    );
+
+    await workbook.xlsx.write(res);
+    res.end();
+  } catch (error: any) {
+    console.error('Failed to export issues to Excel:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to export issues to Excel' });
+    }
   }
 });
 
