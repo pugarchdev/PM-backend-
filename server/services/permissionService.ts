@@ -1,10 +1,10 @@
-import { prisma } from '../../lib/prisma.js';
+import { prisma } from "../../lib/prisma.js";
 
 export class PermissionServiceError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
-    this.name = 'PermissionServiceError';
+    this.name = "PermissionServiceError";
     this.status = status;
   }
 }
@@ -12,7 +12,9 @@ export class PermissionServiceError extends Error {
 // Invalidator hook to avoid circular dependency with auth.ts
 let authCacheInvalidator: ((userId: string) => void) | null = null;
 
-export function registerAuthCacheInvalidator(fn: (userId: string) => void): void {
+export function registerAuthCacheInvalidator(
+  fn: (userId: string) => void,
+): void {
   authCacheInvalidator = fn;
 }
 
@@ -28,19 +30,21 @@ export function invalidateUserAuthCache(userId: string): void {
 export function parsePermissionMap(raw: unknown): Record<string, boolean> {
   if (!raw) return {};
   let parsed: unknown = raw;
-  if (typeof raw === 'string') {
+  if (typeof raw === "string") {
     try {
       parsed = JSON.parse(raw);
     } catch {
       return {};
     }
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return {};
   }
   const result: Record<string, boolean> = {};
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof value === 'boolean') {
+  for (const [key, value] of Object.entries(
+    parsed as Record<string, unknown>,
+  )) {
+    if (typeof value === "boolean") {
       result[key] = value;
     }
   }
@@ -50,49 +54,68 @@ export function parsePermissionMap(raw: unknown): Record<string, boolean> {
 /**
  * Determines whether user has unrestricted administrative access via bypassPermissions flag
  */
-export function isUnrestrictedUser(user: { bypassPermissions?: boolean | null } | null | undefined): boolean {
+export function isUnrestrictedUser(
+  user: { bypassPermissions?: boolean | null } | null | undefined,
+): boolean {
   return Boolean(user?.bypassPermissions);
 }
 
 export const CANONICAL_PERMISSIONS = [
   {
-    key: 'add_project_member',
-    name: 'Add Project Members',
-    description: 'Can add active users to projects they belong to',
+    key: 'add_project',
+    name: 'Add Project',
+    description: 'Can create new projects in the workspace',
+  },
+  {
+    key: 'add_user',
+    name: 'Add User / Pre-Register',
+    description: 'Can pre-register and manage workspace users',
+  },
+  {
+    key: "add_project_member",
+    name: "Add Project Members",
+    description: "Can add active users to projects they belong to",
   },
 ] as const;
 
-let canonicalPermissionsSynced = false;
+const INTERNAL_ASSET_CONFIG_KEYS = ['letter_signature_key', 'letter_stamp_key'];
+const syncedCompanyPermissions = new Set<number>();
 
-export async function ensureCanonicalPermissions(): Promise<void> {
-  if (canonicalPermissionsSynced) return;
+export async function ensureCompanyCanonicalPermissions(
+  companyId: number,
+  dbClient: Pick<typeof prisma, 'configuration'> = prisma
+): Promise<void> {
+  if (!companyId) return;
+  if (dbClient === prisma && syncedCompanyPermissions.has(companyId)) return;
   try {
     for (const perm of CANONICAL_PERMISSIONS) {
-      const existing = await prisma.configuration.findFirst({
-        where: { companyId: null, key: perm.key },
-        select: { id: true },
+      await dbClient.configuration.upsert({
+        where: { companyId_key: { companyId, key: perm.key } },
+        update: {},
+        create: { companyId, key: perm.key, name: perm.name },
       });
-      if (!existing) {
-        await prisma.configuration.create({
-          data: { companyId: null, key: perm.key, name: perm.name },
-        });
-      }
     }
-    canonicalPermissionsSynced = true;
+    if (dbClient === prisma) {
+      syncedCompanyPermissions.add(companyId);
+    }
   } catch (err) {
-    console.warn('[PermissionService] Failed to ensure canonical permissions:', err);
+    console.warn('[PermissionService] Failed to ensure canonical permissions for company:', companyId, err);
   }
 }
 
 /**
- * Retrieves all configuration rows ordered by creation date
+ * Retrieves all company-scoped configuration permission rows ordered by creation date
  */
 export async function getConfigurations(
-  companyId?: number
+  companyId?: number,
 ): Promise<Array<{ id: string; name: string; key: string; createdAt: Date }>> {
-  await ensureCanonicalPermissions();
+  if (!companyId) return [];
+  await ensureCompanyCanonicalPermissions(companyId);
   return prisma.configuration.findMany({
-    where: companyId ? { OR: [{ companyId: null }, { companyId }] } : { companyId: null },
+    where: {
+      companyId,
+      key: { notIn: INTERNAL_ASSET_CONFIG_KEYS },
+    },
     orderBy: { createdAt: 'asc' },
     select: {
       id: true,
@@ -109,38 +132,46 @@ export async function getConfigurations(
 export async function createConfiguration(
   actor: any,
   data: { name: string; key: string },
-  companyId: number
+  companyId: number,
 ): Promise<{ id: string; name: string; key: string; createdAt: Date }> {
   if (!isUnrestrictedUser(actor)) {
-    throw new PermissionServiceError(403, 'Restricted to top-level executive role');
+    throw new PermissionServiceError(
+      403,
+      "Restricted to top-level executive role",
+    );
   }
 
   if (!companyId) {
-    throw new PermissionServiceError(400, 'Company context is required');
+    throw new PermissionServiceError(400, "Company context is required");
   }
 
-  const name = String(data?.name || '').trim();
+  const name = String(data?.name || "").trim();
   if (!name || name.length > 100) {
-    throw new PermissionServiceError(400, 'Configuration name is required (max 100 characters)');
+    throw new PermissionServiceError(
+      400,
+      "Configuration name is required (max 100 characters)",
+    );
   }
 
-  const rawKey = String(data?.key || '').trim().toLowerCase();
+  const rawKey = String(data?.key || "")
+    .trim()
+    .toLowerCase();
   const keyRegex = /^[a-z][a-z0-9_]{1,63}$/;
   if (!keyRegex.test(rawKey)) {
     throw new PermissionServiceError(
       400,
-      'Invalid configuration key format. Must be 2-64 lowercase alphanumeric characters or underscores, starting with a letter.'
+      "Invalid configuration key format. Must be 2-64 lowercase alphanumeric characters or underscores, starting with a letter.",
     );
   }
 
   const existing = await prisma.configuration.findFirst({
     where: {
+      companyId,
       key: rawKey,
-      OR: [{ companyId: null }, { companyId }],
     },
   });
   if (existing) {
-    throw new PermissionServiceError(409, 'Configuration key already exists');
+    throw new PermissionServiceError(409, "Configuration key already exists");
   }
 
   const created = await prisma.configuration.create({
@@ -165,24 +196,34 @@ export async function createConfiguration(
  */
 export async function getUserPermissionKeys(userId: string): Promise<string[]> {
   if (!userId) return [];
-  await ensureCanonicalPermissions();
-  const [permissionRow, configRows] = await Promise.all([
+  const [userRow, permissionRow] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { companyId: true },
+    }),
     prisma.permission.findUnique({
       where: { userId },
       select: { permissions: true },
     }),
-    prisma.configuration.findMany({
-      where: { companyId: null },
-      select: { key: true },
-    }),
   ]);
 
-  if (!permissionRow || !permissionRow.permissions) return [];
+  if (!userRow?.companyId || !permissionRow || !permissionRow.permissions) return [];
+  await ensureCompanyCanonicalPermissions(userRow.companyId);
+
+  const configRows = await prisma.configuration.findMany({
+    where: {
+      companyId: userRow.companyId,
+      key: { notIn: INTERNAL_ASSET_CONFIG_KEYS },
+    },
+    select: { key: true },
+  });
 
   const map = parsePermissionMap(permissionRow.permissions);
   const validKeySet = new Set(configRows.map((c) => c.key));
 
-  return Object.keys(map).filter((key) => validKeySet.has(key) && map[key] === true);
+  return Object.keys(map).filter(
+    (key) => validKeySet.has(key) && map[key] === true,
+  );
 }
 
 /**
@@ -208,7 +249,7 @@ export async function hasPermission(user: any, key: string): Promise<boolean> {
  */
 export function canManageTargetRank(
   actor: { roleRank: number; bypassPermissions?: boolean },
-  targetRank: number
+  targetRank: number,
 ): boolean {
   if (isUnrestrictedUser(actor)) {
     return targetRank >= actor.roleRank;
@@ -222,7 +263,7 @@ export function canManageTargetRank(
 export async function canAccessUserManagement(actor: any): Promise<boolean> {
   if (!actor) return false;
   if (isUnrestrictedUser(actor)) return true;
-  return hasPermission(actor, 'add_user');
+  return hasPermission(actor, "add_user");
 }
 
 export interface PermissionItem {
@@ -243,19 +284,27 @@ export interface TargetUserPermissionsResponse {
  */
 export async function getTargetUserPermissions(
   actor: any,
-  targetUserId: string
+  targetUserId: string,
 ): Promise<TargetUserPermissionsResponse> {
   const hasUserMgmtAccess = await canAccessUserManagement(actor);
   if (!hasUserMgmtAccess) {
-    throw new PermissionServiceError(403, 'Forbidden: Insufficient permissions to view or manage users');
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: Insufficient permissions to view or manage users",
+    );
   }
 
   const targetUser = await prisma.user.findUnique({
     where: { id: targetUserId },
     include: { roleDefinition: true },
   });
-  if (!targetUser || !actor?.companyId || targetUser.companyId !== actor.companyId || targetUser.deletedAt !== null) {
-    throw new PermissionServiceError(404, 'Target user not found');
+  if (
+    !targetUser ||
+    !actor?.companyId ||
+    targetUser.companyId !== actor.companyId ||
+    targetUser.deletedAt !== null
+  ) {
+    throw new PermissionServiceError(404, "Target user not found");
   }
 
   const targetRank = targetUser.roleDefinition?.rank ?? 4;
@@ -264,14 +313,19 @@ export async function getTargetUserPermissions(
   if (!canManageTargetRank(actor, targetRank)) {
     throw new PermissionServiceError(
       403,
-      'Forbidden: You cannot view or manage permissions of users at or above your hierarchy rank'
+      "Forbidden: You cannot view or manage permissions of users at or above your hierarchy rank",
     );
   }
 
+  await ensureCompanyCanonicalPermissions(targetUser.companyId);
+
   const [configs, targetPermissionRow] = await Promise.all([
     prisma.configuration.findMany({
-      where: { companyId: null },
-      orderBy: { createdAt: 'asc' },
+      where: {
+        companyId: targetUser.companyId,
+        key: { notIn: INTERNAL_ASSET_CONFIG_KEYS },
+      },
+      orderBy: { createdAt: "asc" },
       select: { key: true, name: true },
     }),
     prisma.permission.findUnique({
@@ -286,14 +340,15 @@ export async function getTargetUserPermissions(
     configs.map(async (config) => {
       const isEnabled = targetBypass ? true : Boolean(map[config.key]);
       const actorHasKey = await hasPermission(actor, config.key);
-      const canToggle = !targetBypass && actor.id !== targetUserId && actorHasKey;
+      const canToggle =
+        !targetBypass && actor.id !== targetUserId && actorHasKey;
       return {
         key: config.key,
         name: config.name,
         isEnabled,
         canToggle,
       };
-    })
+    }),
   );
 
   return {
@@ -309,53 +364,74 @@ export async function getTargetUserPermissions(
 export async function updateUserPermissions(
   actor: any,
   targetUserId: string,
-  rawUpdates: Array<{ key: string; isEnabled: boolean }>
+  rawUpdates: Array<{ key: string; isEnabled: boolean }>,
 ): Promise<TargetUserPermissionsResponse> {
   if (!Array.isArray(rawUpdates) || rawUpdates.length === 0) {
-    throw new PermissionServiceError(400, 'No permission updates provided');
+    throw new PermissionServiceError(400, "No permission updates provided");
   }
 
   if (actor.id === targetUserId) {
-    throw new PermissionServiceError(403, 'Forbidden: You cannot modify your own permissions');
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: You cannot modify your own permissions",
+    );
   }
 
   const hasUserMgmtAccess = await canAccessUserManagement(actor);
   if (!hasUserMgmtAccess) {
-    throw new PermissionServiceError(403, 'Forbidden: Insufficient permissions to manage users');
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: Insufficient permissions to manage users",
+    );
   }
 
   const targetUser = await prisma.user.findUnique({
     where: { id: targetUserId },
     include: { roleDefinition: true },
   });
-  if (!targetUser || !actor?.companyId || targetUser.companyId !== actor.companyId || targetUser.deletedAt !== null) {
-    throw new PermissionServiceError(404, 'Target user not found');
+  if (
+    !targetUser ||
+    !actor?.companyId ||
+    targetUser.companyId !== actor.companyId ||
+    targetUser.deletedAt !== null
+  ) {
+    throw new PermissionServiceError(404, "Target user not found");
   }
 
   const targetRank = targetUser.roleDefinition?.rank ?? 4;
   const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
 
   if (targetBypass) {
-    throw new PermissionServiceError(403, 'Forbidden: Permissions cannot be modified for unrestricted users');
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: Permissions cannot be modified for unrestricted users",
+    );
   }
 
   if (!canManageTargetRank(actor, targetRank)) {
     throw new PermissionServiceError(
       403,
-      'Forbidden: You cannot modify permissions of users at or above your hierarchy rank'
+      "Forbidden: You cannot modify permissions of users at or above your hierarchy rank",
     );
   }
 
-  // Validate all keys exist in configuration
+  // Validate all keys exist in company configuration
+  await ensureCompanyCanonicalPermissions(targetUser.companyId);
   const validConfigs = await prisma.configuration.findMany({
-    where: { companyId: null },
+    where: {
+      companyId: targetUser.companyId,
+      key: { notIn: INTERNAL_ASSET_CONFIG_KEYS },
+    },
     select: { key: true },
   });
   const validKeySet = new Set(validConfigs.map((c) => c.key));
 
   for (const update of rawUpdates) {
     if (!validKeySet.has(update.key)) {
-      throw new PermissionServiceError(400, `Unknown configuration key: "${update.key}"`);
+      throw new PermissionServiceError(
+        400,
+        `Unknown configuration key: "${update.key}"`,
+      );
     }
   }
 
@@ -366,7 +442,7 @@ export async function updateUserPermissions(
       if (!actorHasKey) {
         throw new PermissionServiceError(
           403,
-          `Forbidden: Cannot assign or revoke permission "${update.key}" which you do not possess`
+          `Forbidden: Cannot assign or revoke permission "${update.key}" which you do not possess`,
         );
       }
     }
@@ -411,7 +487,7 @@ export async function updateUserPermissions(
 export async function addAutoJoinRoleUsersToProject(
   tx: any,
   projectId: string,
-  companyId?: number
+  companyId?: number,
 ): Promise<void> {
   if (!projectId) return;
 
@@ -446,7 +522,7 @@ export async function addAutoJoinRoleUsersToProject(
       data: users.map((u: { id: string }) => ({
         projectId,
         userId: u.id,
-        role: 'Member',
+        role: "Member",
       })),
       skipDuplicates: true,
     });
@@ -457,7 +533,10 @@ export async function addAutoJoinRoleUsersToProject(
  * Query all Project IDs in the user's company and insert ProjectMembership rows with role 'Member'
  * for the specified user using skipDuplicates: true.
  */
-export async function addUserToAllExistingProjects(userId: string, companyId?: number): Promise<void> {
+export async function addUserToAllExistingProjects(
+  userId: string,
+  companyId?: number,
+): Promise<void> {
   if (!userId) return;
 
   let resolvedCompanyId = companyId;
@@ -480,10 +559,9 @@ export async function addUserToAllExistingProjects(userId: string, companyId?: n
       data: projects.map((p) => ({
         projectId: p.id,
         userId,
-        role: 'Member',
+        role: "Member",
       })),
       skipDuplicates: true,
     });
   }
 }
-

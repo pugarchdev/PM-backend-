@@ -130,12 +130,12 @@ model Role {
 
 model Configuration {
   id        String   @id @default(cuid())
-  companyId Int?
+  companyId Int
   name      String
   key       String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
-  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
   @@unique([companyId, key])
   @@index([companyId])

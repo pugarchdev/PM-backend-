@@ -13,6 +13,7 @@ import {
 } from '../auth.js';
 import { requireSuperAdmin } from '../middleware/tenant.js';
 import { provisionDefaultCompanyRoles } from '../services/companyProvisioner.js';
+import { ensureCompanyCanonicalPermissions } from '../services/permissionService.js';
 import { removeCompanyPushSubscriptions } from '../services/pushService.js';
 
 const router = Router();
@@ -232,6 +233,7 @@ router.post('/companies', async (req: AuthRequest, res: Response) => {
       });
 
       const { adminRole, roles } = await provisionDefaultCompanyRoles(tx, company.id);
+      await ensureCompanyCanonicalPermissions(company.id, tx);
 
       const admin = await tx.user.create({
         data: {
