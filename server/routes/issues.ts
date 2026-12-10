@@ -10,6 +10,7 @@ import {
   buildTaskVisibilityWhere,
 } from '../services/authorizationService.js';
 import { createNotification } from '../services/notificationService.js';
+import { sendIssueWorkflowEmail } from '../services/emailService.js';
 import {
   validateEvidenceFile,
   storeEvidenceAttachment,
@@ -157,7 +158,7 @@ function buildIssueFilterWhere(
   query: AuthRequest['query'],
   userId: string
 ): { error?: string; status?: number; where?: any } {
-  const { projectId, subProjectId, assigneeId, assignedToMe, severity, state, search, fromDate, toDate } = query;
+  const { projectId, subProjectId, assigneeId, assignedToMe, reportedById, severity, state, search, fromDate, toDate } = query;
   const where: any = { companyId };
 
   if (projectId && projectId !== 'ALL') {
@@ -175,7 +176,16 @@ function buildIssueFilterWhere(
   }
 
   if (subProjectId && subProjectId !== 'ALL') {
-    where.subProjectId = String(subProjectId);
+    const sub = String(subProjectId);
+    if (sub === 'main' || sub === 'MAIN') {
+      where.subProjectId = null;
+    } else {
+      where.subProjectId = sub;
+    }
+  }
+
+  if (reportedById && reportedById !== 'ALL') {
+    where.raisedBy = String(reportedById);
   }
 
   if (assignedToMe === 'true') {
@@ -188,6 +198,10 @@ function buildIssueFilterWhere(
     const s = String(state);
     if (s === 'OPEN' || s === 'Open') {
       where.state = { not: 'Closed' };
+    } else if (s === 'OPEN_ONLY') {
+      where.state = 'Open';
+    } else if (s === 'PENDING_VERIFICATION' || s === 'Pending Verification') {
+      where.state = 'Pending Verification';
     } else if (s === 'CLOSED' || s === 'Closed') {
       where.state = 'Closed';
     } else {
@@ -792,6 +806,144 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+// POST /api/issues/:id/mark-resolved - Assignee / PM / Admin marks issue resolved (Pending Verification)
+router.post('/:id/mark-resolved', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const { resolutionNote } = req.body || {};
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
+      include: {
+        project: true,
+        raiser: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!issue) {
+      return res.status(404).json({ error: 'Issue not found' });
+    }
+
+    const ctx = await getUserHierarchyContext(user.id);
+    const isAssignee = issue.assigneeId === user.id;
+    const isManagerOrAdmin = canManageIssue(ctx, issue);
+    if (!isAssignee && !isManagerOrAdmin) {
+      return res.status(403).json({
+        error: 'Forbidden: Only the Assignee, Project Manager, or Admin can mark this issue resolved.',
+      });
+    }
+
+    const trimmedNote = typeof resolutionNote === 'string' && resolutionNote.trim() ? resolutionNote.trim() : null;
+    const updated = await prisma.issue.update({
+      where: { id: req.params.id },
+      data: {
+        state: 'Pending Verification',
+        resolutionNote: trimmedNote,
+      },
+      include: {
+        project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
+        owner: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+        raiser: { select: { id: true, name: true } },
+      },
+    });
+
+    if (issue.raisedBy && issue.raisedBy !== user.id) {
+      void createNotification({
+        companyId: req.tenantId!,
+        userId: issue.raisedBy,
+        projectId: issue.projectId,
+        title: 'Issue Marked Resolved — Please Verify',
+        message: `${user.name} marked "${issue.title}" as resolved. Please verify and close the issue.`,
+        type: 'issue_assignment',
+        linkUrl: `/projects/${issue.projectId}?tab=issues`,
+        isPush: true,
+      }).catch((err) => {
+        console.error('[Issues] Mark-resolved notification failed:', err);
+      });
+
+      if (issue.raiser?.email) {
+        void sendIssueWorkflowEmail({
+          to: issue.raiser.email,
+          recipientName: issue.raiser.name,
+          actorName: user.name,
+          projectName: issue.project.name,
+          projectId: issue.projectId,
+          issueTitle: issue.title,
+          severity: issue.severity,
+          action: 'MARK_RESOLVED',
+          note: trimmedNote,
+        });
+      }
+    }
+
+    res.json({ message: 'Issue marked resolved and awaiting verification', issue: updated });
+  } catch (error: any) {
+    console.error('Failed to mark issue resolved:', error);
+    res.status(500).json({ error: 'Failed to mark issue resolved' });
+  }
+});
+
+// POST /api/issues/:id/verify-close - Reporter / PM / Admin verifies resolution and closes issue
+router.post('/:id/verify-close', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId! },
+      include: { project: true },
+    });
+
+    if (!issue) {
+      return res.status(404).json({ error: 'Issue not found' });
+    }
+
+    const ctx = await getUserHierarchyContext(user.id);
+    const isReporter = issue.raisedBy === user.id;
+    const isManagerOrAdmin = canManageIssue(ctx, issue);
+    if (!isReporter && !isManagerOrAdmin) {
+      return res.status(403).json({
+        error: 'Forbidden: Only the Reporter, Project Manager, or Admin can verify and close this issue.',
+      });
+    }
+
+    const updated = await prisma.issue.update({
+      where: { id: req.params.id },
+      data: {
+        state: 'Closed',
+        closedAt: new Date(),
+      },
+      include: {
+        project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
+        owner: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+        raiser: { select: { id: true, name: true } },
+      },
+    });
+
+    if (issue.assigneeId && issue.assigneeId !== user.id) {
+      void createNotification({
+        companyId: req.tenantId!,
+        userId: issue.assigneeId,
+        projectId: issue.projectId,
+        title: 'Issue Verified & Closed',
+        message: `${user.name} verified and closed "${issue.title}".`,
+        type: 'issue_assignment',
+        linkUrl: `/projects/${issue.projectId}?tab=issues`,
+        isPush: true,
+      }).catch((err) => {
+        console.error('[Issues] Verify-close notification failed:', err);
+      });
+    }
+
+    res.json({ message: 'Issue verified and closed', issue: updated });
+  } catch (error: any) {
+    console.error('Failed to verify and close issue:', error);
+    res.status(500).json({ error: 'Failed to verify and close issue' });
+  }
+});
+
 // POST /api/issues/:id/close - Close issue (Rule: closing requires no comment)
 router.post('/:id/close', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -824,16 +976,16 @@ router.post('/:id/close', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-// POST /api/issues/:id/reopen - Reopen issue (Rule: reopening requires a comment!)
+// POST /api/issues/:id/reopen - Reopen / reassign issue
 router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
-    const { comment } = req.body;
-    if (!comment || !comment.trim()) {
-      return res.status(400).json({
-        error: 'A non-empty comment explaining the reason is strictly required when reopening an issue.',
-      });
-    }
+    const { comment, reason, assigneeId } = req.body || {};
+    const note = typeof reason === 'string' && reason.trim()
+      ? reason.trim()
+      : typeof comment === 'string' && comment.trim()
+        ? comment.trim()
+        : '';
 
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId! },
@@ -844,8 +996,21 @@ router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) 
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    if (!canManageIssue(ctx, issue)) {
+    const isReporter = issue.raisedBy === user.id;
+    if (!isReporter && !canManageIssue(ctx, issue)) {
       return res.status(403).json({ error: 'Forbidden: You do not have permission to reopen this issue.' });
+    }
+
+    let targetAssigneeId = issue.assigneeId;
+    if (typeof assigneeId === 'string' && assigneeId.trim()) {
+      const validUser = await prisma.user.findFirst({
+        where: { id: assigneeId.trim(), companyId: req.tenantId!, deletedAt: null },
+        select: { id: true },
+      });
+      if (!validUser) {
+        return res.status(400).json({ error: 'Selected assignee does not belong to this company.' });
+      }
+      targetAssigneeId = validUser.id;
     }
 
     const updated = await prisma.issue.update({
@@ -853,16 +1018,50 @@ router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) 
       data: {
         state: 'Open',
         closedAt: null,
-        reopenComment: comment.trim(),
+        assigneeId: targetAssigneeId,
+        reopenComment: note || issue.reopenComment,
       },
       include: {
         project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
         owner: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+        raiser: { select: { id: true, name: true } },
       },
     });
 
+    if (targetAssigneeId && targetAssigneeId !== user.id) {
+      void createNotification({
+        companyId: req.tenantId!,
+        userId: targetAssigneeId,
+        projectId: issue.projectId,
+        title: 'Issue Still Not Resolved — Reassigned',
+        message: `${user.name} reopened "${issue.title}"${note ? `: ${note}` : ' — still not resolved.'}`,
+        type: 'issue_assignment',
+        linkUrl: `/projects/${issue.projectId}?tab=issues`,
+        isPush: true,
+      }).catch((err) => {
+        console.error('[Issues] Reopen notification failed:', err);
+      });
+
+      if (updated.assignee?.email) {
+        void sendIssueWorkflowEmail({
+          to: updated.assignee.email,
+          recipientName: updated.assignee.name,
+          actorName: user.name,
+          projectName: issue.project.name,
+          projectId: issue.projectId,
+          issueTitle: issue.title,
+          severity: issue.severity,
+          action: 'REOPENED',
+          note: note || null,
+        });
+      }
+    }
+
     res.json({ message: 'Issue reopened', issue: updated });
   } catch (error: any) {
+    console.error('Failed to reopen issue:', error);
     res.status(500).json({ error: 'Failed to reopen issue' });
   }
 });

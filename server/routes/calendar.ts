@@ -297,6 +297,7 @@ router.get('/today', async (req: AuthRequest, res: Response) => {
         assigneeName: task.assignee?.name,
         state: task.state,
         priority: task.priority,
+        createdAt: task.createdAt.toISOString(),
       },
     }));
 

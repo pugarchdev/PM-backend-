@@ -370,6 +370,7 @@ model Issue {
   raisedBy          String
   raisedAt          DateTime          @default(now())
   closedAt          DateTime?
+  resolutionNote    String?
   reopenComment     String?
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt

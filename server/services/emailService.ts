@@ -1053,3 +1053,104 @@ export async function sendReminderEmail(params: SendReminderEmailParams): Promis
     return false;
   }
 }
+
+export interface SendIssueWorkflowEmailParams {
+  to: string;
+  recipientName: string;
+  actorName: string;
+  projectName: string;
+  projectId: string;
+  issueTitle: string;
+  severity: string;
+  action: 'MARK_RESOLVED' | 'REOPENED';
+  note?: string | null;
+}
+
+/**
+ * Dispatches an issue resolution-verification or reopen/reassignment email.
+ * Logs clearly on SMTP failure and never throws.
+ */
+export async function sendIssueWorkflowEmail(
+  params: SendIssueWorkflowEmailParams
+): Promise<{ delivered: boolean }> {
+  try {
+    const {
+      to,
+      recipientName,
+      actorName,
+      projectName,
+      projectId,
+      issueTitle,
+      severity,
+      action,
+      note,
+    } = params;
+    const portalUrl = resolvePortalUrl();
+    const issueUrl = `${portalUrl}/projects/${projectId}?tab=issues`;
+
+    const isResolved = action === 'MARK_RESOLVED';
+    const eyebrow = isResolved ? 'Issue Resolution — Verification Required' : 'Issue Reopened — Action Required';
+    const subject = isResolved
+      ? `Issue Marked Resolved — Please Verify: ${issueTitle} (${projectName})`
+      : `Issue Still Not Resolved — Reassigned: ${issueTitle} (${projectName})`;
+    const headline = isResolved
+      ? `<strong>${actorName}</strong> marked <strong>"${issueTitle}"</strong> as resolved in <strong>${projectName}</strong>. Please verify and close the issue.`
+      : `<strong>${actorName}</strong> reopened <strong>"${issueTitle}"</strong> in <strong>${projectName}</strong>${note ? `: "${note}"` : ' — still not resolved.'}`;
+
+    const text = [
+      `Hello ${recipientName || 'Team Member'},`,
+      '',
+      isResolved
+        ? `${actorName} marked "${issueTitle}" as resolved in "${projectName}". Please verify and close the issue.`
+        : `${actorName} reopened "${issueTitle}" in "${projectName}"${note ? `: ${note}` : ' — still not resolved.'}`,
+      `Severity: ${severity}`,
+      note ? `Note: ${note}` : '',
+      '',
+      `Open Project Issues: ${issueUrl}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const html = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin:0;padding:0;background-color:#F7F4ED;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#231E1B;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F7F4ED;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#FFFFFF;border-radius:20px;border:1px solid #EAE3D5;overflow:hidden;">
+          <tr>
+            <td style="padding:24px 28px;border-bottom:1px solid #F0EAE0;background-color:#FBF9F4;">
+              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#6A0D2A;">${eyebrow}</div>
+              <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;color:#231E1B;">${issueTitle}</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:24px 28px;font-size:14px;line-height:1.6;color:#4B443D;">
+              <p style="margin:0 0 14px;">Hello <strong>${recipientName || 'Team Member'}</strong>,</p>
+              <p style="margin:0 0 16px;">${headline}</p>
+              ${note ? `<p style="margin:0 0 16px;padding:12px 14px;background-color:#FAF8F4;border:1px solid #EBE4D5;border-radius:12px;font-size:13px;"><strong>Note:</strong> ${note}</p>` : ''}
+              <a href="${issueUrl}" style="display:inline-block;padding:10px 20px;background-color:#6A0D2A;color:#FFFFFF;text-decoration:none;border-radius:999px;font-size:13px;font-weight:600;">Review Issue</a>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`.trim();
+
+    const result = await deliverMail({ to, subject, text, html });
+    if (!result.delivered && !result.unconfigured) {
+      console.error('[IssueWorkflow Email Failed]', { to, action, issueTitle });
+    }
+    return { delivered: result.delivered };
+  } catch (err: any) {
+    console.error('[IssueWorkflow Email Failed]', err?.message || err);
+    return { delivered: false };
+  }
+}

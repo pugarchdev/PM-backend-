@@ -143,6 +143,9 @@ function getStatusStyle(status: string): { fillArgb: string; fontArgb: string } 
   if (normalized === 'in progress' || normalized === 'in_progress') {
     return { fillArgb: 'FFDBEAFE', fontArgb: 'FF1E40AF' };
   }
+  if (normalized === 'pending verification' || normalized === 'pending_verification') {
+    return { fillArgb: 'FFE0E7FF', fontArgb: 'FF3730A3' };
+  }
   if (normalized === 'resolved' || normalized === 'closed') {
     return { fillArgb: 'FFDCFCE7', fontArgb: 'FF166534' };
   }
