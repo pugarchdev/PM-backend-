@@ -56,7 +56,9 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
             where: {
               ...buildTaskVisibilityWhere(companyId, user.id),
               state: { not: 'Completed' },
-              ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }),
+              ...(ctx.bypassPermissions || ctx.isExecutive
+                ? {}
+                : { OR: [{ phaseId: null }, { phase: { projectId: { in: ctx.authorizedProjectIds } } }] }),
             },
             select: {
               id: true,
@@ -214,7 +216,9 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
             where: {
               ...buildTaskVisibilityWhere(companyId, user.id),
               state: { not: 'Completed' },
-              ...(ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }),
+              ...(ctx.bypassPermissions || ctx.isExecutive
+                ? {}
+                : { OR: [{ phaseId: null }, { phase: { projectId: { in: ctx.authorizedProjectIds } } }] }),
             },
             select: {
               id: true,

@@ -122,8 +122,9 @@ export async function getCalendarEvents(
       color: '#3B82F6', // Blue for tasks
       extendedProps: {
         type: 'task',
-        projectId: task.phase.project.id,
-        projectName: task.phase.project.name,
+        projectId: task.phase?.project?.id ?? null,
+        projectName: task.phase?.project?.name ?? (task.category ? `General (${task.category})` : 'General Tasks'),
+        category: task.category ?? null,
         taskId: task.id,
         assigneeId: task.assigneeId,
         assigneeName: task.assignee?.name,
@@ -288,8 +289,9 @@ router.get('/today', async (req: AuthRequest, res: Response) => {
       color: '#3B82F6',
       extendedProps: {
         type: 'task',
-        projectId: task.phase.project.id,
-        projectName: task.phase.project.name,
+        projectId: task.phase?.project?.id ?? null,
+        projectName: task.phase?.project?.name ?? (task.category ? `General (${task.category})` : 'General Tasks'),
+        category: task.category ?? null,
         taskId: task.id,
         assigneeId: task.assigneeId,
         assigneeName: task.assignee?.name,

@@ -266,11 +266,13 @@ router.get('/', async (req: AuthRequest, res: Response) => {
           category: 'RISK_FLAG',
           title: `Task Risk Flagged: ${task.title}`,
           subtitle: task.riskFlagReason || 'Execution risk noted by team',
-          projectId: task.phase.project.id,
-          projectName: task.phase.project.name,
+          projectId: task.phase?.project?.id ?? null,
+          projectName: task.phase?.project?.name ?? 'General Tasks',
           severity: 'High',
           timestamp: task.updatedAt,
-          linkUrl: `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}`,
+          linkUrl: task.phase?.project
+            ? `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}`
+            : '/general-tasks',
         });
       }
 
@@ -281,11 +283,13 @@ router.get('/', async (req: AuthRequest, res: Response) => {
           category: 'BLOCKED',
           title: `Task Blocked: ${task.title}`,
           subtitle: `Assigned to ${task.assignee?.name || 'Unassigned'}`,
-          projectId: task.phase.project.id,
-          projectName: task.phase.project.name,
+          projectId: task.phase?.project?.id ?? null,
+          projectName: task.phase?.project?.name ?? 'General Tasks',
           severity: 'Critical',
           timestamp: task.updatedAt,
-          linkUrl: `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}`,
+          linkUrl: task.phase?.project
+            ? `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}`
+            : '/general-tasks',
         });
       }
 
@@ -296,11 +300,13 @@ router.get('/', async (req: AuthRequest, res: Response) => {
           category: 'QUALITY_CHECK',
           title: `Mandatory Quality Check: ${check.label}`,
           subtitle: `Required for completion of "${check.task.title}"`,
-          projectId: check.task.phase.project.id,
-          projectName: check.task.phase.project.name,
+          projectId: check.task.phase?.project?.id ?? null,
+          projectName: check.task.phase?.project?.name ?? 'General Tasks',
           severity: 'Normal',
           timestamp: check.createdAt,
-          linkUrl: `/projects/${check.task.phase.project.id}?tab=tasks&task=${check.task.id}`,
+          linkUrl: check.task.phase?.project
+            ? `/projects/${check.task.phase.project.id}?tab=tasks&task=${check.task.id}`
+            : '/general-tasks',
         });
       }
 

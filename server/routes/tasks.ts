@@ -64,6 +64,7 @@ const taskListSelect = {
   phaseId: true,
   title: true,
   description: true,
+  category: true,
   assigneeId: true,
   createdById: true,
   priority: true,
@@ -125,7 +126,14 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const { projectId, phaseId, assigneeId, scope, state, priority, hasRiskFlag, search, sortBy, sortOrder } = req.query;
+    const { projectId, phaseId, assigneeId, scope, state, priority, category, assignedToMe, fromDate, toDate, hasRiskFlag, search, sortBy, sortOrder } = req.query;
+
+    const standaloneVisibilityOr = [
+      { createdById: user.id },
+      { assigneeId: user.id },
+      ...(ctx.allSubordinateIds.length > 0 ? [{ assigneeId: { in: ctx.allSubordinateIds } }] : []),
+    ];
+    const canSeeAllStandalone = ctx.isExecutive || ctx.bypassPermissions || ctx.roleRank <= 2;
 
     const where: any = { AND: [buildTaskVisibilityWhere(req.tenantId!, user.id)] };
     if (projectId) {
@@ -134,15 +142,38 @@ router.get('/', async (req: AuthRequest, res: Response) => {
         return res.status(403).json({ error: 'Forbidden: You do not have access to this project.' });
       }
       where.phase = { projectId: pId };
+    } else if (scope === 'general') {
+      where.phaseId = null;
+      if (!canSeeAllStandalone) {
+        where.AND.push({ OR: standaloneVisibilityOr });
+      }
+    } else if (scope === 'project') {
+      where.phaseId = { not: null };
+      if (!ctx.isExecutive) {
+        where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      }
     } else if (!ctx.isExecutive) {
-      where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      where.AND.push({
+        OR: [
+          { phase: { projectId: { in: ctx.authorizedProjectIds } } },
+          canSeeAllStandalone
+            ? { phaseId: null }
+            : { phaseId: null, OR: standaloneVisibilityOr },
+        ],
+      });
     }
 
     if (phaseId) {
       where.phaseId = String(phaseId);
     }
 
-    if (scope === 'mine') {
+    if (category && typeof category === 'string' && category !== 'ALL') {
+      where.category = category;
+    }
+
+    if (assignedToMe === 'true') {
+      where.assigneeId = user.id;
+    } else if (scope === 'mine') {
       where.assigneeId = user.id;
     } else if (scope === 'subordinates') {
       if (ctx.isExecutive) {
@@ -154,6 +185,21 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       }
     } else if (assigneeId) {
       where.assigneeId = String(assigneeId);
+    }
+
+    if (fromDate || toDate) {
+      const createdAtFilter: any = {};
+      if (typeof fromDate === 'string' && fromDate) {
+        const d = new Date(fromDate);
+        if (!isNaN(d.getTime())) createdAtFilter.gte = d;
+      }
+      if (typeof toDate === 'string' && toDate) {
+        const d = new Date(toDate);
+        if (!isNaN(d.getTime())) createdAtFilter.lte = d;
+      }
+      if (Object.keys(createdAtFilter).length > 0) {
+        where.createdAt = createdAtFilter;
+      }
     }
 
     if (state && typeof state === 'string' && state !== 'ALL') {
@@ -230,20 +276,50 @@ router.get('/summary', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const { projectId, assigneeId, scope } = req.query;
+    const { projectId, assigneeId, scope, category, assignedToMe } = req.query;
 
-    const where: any = { ...buildTaskVisibilityWhere(req.tenantId!, user.id) };
+    const standaloneVisibilityOr = [
+      { createdById: user.id },
+      { assigneeId: user.id },
+      ...(ctx.allSubordinateIds.length > 0 ? [{ assigneeId: { in: ctx.allSubordinateIds } }] : []),
+    ];
+    const canSeeAllStandalone = ctx.isExecutive || ctx.bypassPermissions || ctx.roleRank <= 2;
+
+    const where: any = { AND: [buildTaskVisibilityWhere(req.tenantId!, user.id)] };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
         return res.status(403).json({ error: 'Forbidden: You do not have access to this project.' });
       }
       where.phase = { projectId: pId };
+    } else if (scope === 'general') {
+      where.phaseId = null;
+      if (!canSeeAllStandalone) {
+        where.AND.push({ OR: standaloneVisibilityOr });
+      }
+    } else if (scope === 'project') {
+      where.phaseId = { not: null };
+      if (!ctx.isExecutive) {
+        where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      }
     } else if (!ctx.isExecutive) {
-      where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      where.AND.push({
+        OR: [
+          { phase: { projectId: { in: ctx.authorizedProjectIds } } },
+          canSeeAllStandalone
+            ? { phaseId: null }
+            : { phaseId: null, OR: standaloneVisibilityOr },
+        ],
+      });
     }
 
-    if (scope === 'mine') {
+    if (category && typeof category === 'string' && category !== 'ALL') {
+      where.category = category;
+    }
+
+    if (assignedToMe === 'true') {
+      where.assigneeId = user.id;
+    } else if (scope === 'mine') {
       where.assigneeId = user.id;
     } else if (scope === 'subordinates') {
       if (ctx.isExecutive) {
@@ -434,24 +510,29 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     }
 
     const companyId = req.tenantId!;
-    const phase = await prisma.phase.findFirst({
-      where: { id: validation.data.phaseId, project: { companyId } },
-      include: { project: true },
-    });
+    const rawPhaseId = validation.data.phaseId ? String(validation.data.phaseId).trim() : null;
+    const phase = rawPhaseId
+      ? await prisma.phase.findFirst({
+          where: { id: rawPhaseId, project: { companyId } },
+          include: { project: true },
+        })
+      : null;
 
-    if (!phase) {
+    if (rawPhaseId && !phase) {
       return res.status(404).json({ error: 'Phase does not exist.' });
     }
 
-    // Verify project authorization
-    if (!canViewProject(ctx, phase.projectId)) {
+    // Verify project authorization when linked to a phase
+    if (phase && !canViewProject(ctx, phase.projectId)) {
       return res.status(403).json({
         error: 'Forbidden: You must have access to this project to create tasks.',
       });
     }
 
-    const isPostBaseline = !!phase.project.baselineId;
-    const canAssignOthers = canAssignProjectTasks(ctx, phase.project);
+    const isPostBaseline = phase ? !!phase.project.baselineId : false;
+    const canAssignOthers = phase
+      ? canAssignProjectTasks(ctx, phase.project)
+      : ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || ctx.allSubordinateIds.length > 0;
 
     const rawIds =
       validation.data.assigneeIds && validation.data.assigneeIds.length > 0
@@ -533,16 +614,25 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     }
 
     if (validation.data.dependsOn) {
+      const depWhere: any = {
+        id: validation.data.dependsOn,
+        ...buildTaskVisibilityWhere(companyId, user.id),
+      };
+      if (phase) {
+        depWhere.phase = { projectId: phase.projectId };
+      } else {
+        depWhere.phaseId = null;
+      }
       const depTask = await prisma.task.findFirst({
-        where: {
-          id: validation.data.dependsOn,
-          ...buildTaskVisibilityWhere(companyId, user.id),
-          phase: { projectId: phase.projectId },
-        },
+        where: depWhere,
         select: { id: true },
       });
       if (!depTask) {
-        return res.status(400).json({ error: 'Blocking dependency task does not exist in this project.' });
+        return res.status(400).json({
+          error: phase
+            ? 'Blocking dependency task does not exist in this project.'
+            : 'Blocking dependency task does not exist.',
+        });
       }
     }
 
@@ -552,9 +642,10 @@ router.post('/', async (req: AuthRequest, res: Response) => {
         const t = await tx.task.create({
           data: {
             companyId,
-            phaseId: validation.data.phaseId,
+            phaseId: phase ? phase.id : null,
             title: validation.data.title,
             description: validation.data.description ?? null,
+            category: validation.data.category ?? (phase ? null : 'General'),
             assigneeId: targetAssigneeId,
             createdById: ctx.userId,
             priority: validation.data.priority,
@@ -564,7 +655,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
             frequency,
             dailyHours,
             dependsOn: validation.data.dependsOn || null,
-            isBaselined: !isPostBaseline,
+            isBaselined: phase ? !isPostBaseline : false,
             isPrivate,
             state: 'Not started',
           },
@@ -572,11 +663,19 @@ router.post('/', async (req: AuthRequest, res: Response) => {
             assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
             createdBy: { select: { id: true, name: true } },
             qualityChecks: true,
+            phase: {
+              select: {
+                id: true,
+                name: true,
+                projectId: true,
+                project: { select: { id: true, name: true } },
+              },
+            },
           },
         });
         created.push(t);
 
-        if (isPostBaseline && !isPrivate) {
+        if (phase && isPostBaseline && !isPrivate) {
           await tx.changeLogEntry.create({
             data: {
               projectId: phase.projectId,
@@ -596,111 +695,186 @@ router.post('/', async (req: AuthRequest, res: Response) => {
         }
       }
 
-      for (const assigneeUserId of nonNullAssigneeIds) {
-        await tx.projectMembership.upsert({
-          where: {
-            projectId_userId: {
+      if (phase) {
+        for (const assigneeUserId of nonNullAssigneeIds) {
+          await tx.projectMembership.upsert({
+            where: {
+              projectId_userId: {
+                projectId: phase.projectId,
+                userId: assigneeUserId,
+              },
+            },
+            update: {},
+            create: {
               projectId: phase.projectId,
               userId: assigneeUserId,
+              role: 'Member',
             },
-          },
-          update: {},
-          create: {
-            projectId: phase.projectId,
-            userId: assigneeUserId,
-            role: 'Member',
-          },
-        });
+          });
+        }
       }
 
       return created;
     });
 
-    // Post-transaction notifications & email (awaited before response for serverless compatibility)
+    // Post-transaction notifications & non-blocking email delivery
     const assignedTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId && t.assigneeId !== ctx.userId);
     for (const t of assignedTasks) {
-      try {
-        await createNotification({
-          companyId,
-          userId: t.assigneeId!,
-          projectId: phase.projectId,
-          title: 'New Task Assigned',
-          message: `You were assigned: "${t.title}" (${t.plannedHours} hrs planned)`,
-          type: 'task_assignment',
-          linkUrl: `/projects/${phase.projectId}`,
-        });
+      const isGeneral = !phase;
+      const bodyMessage = isGeneral
+        ? `You were assigned: "${t.title}" (${t.category || 'General Tasks'}${t.plannedHours ? `, ${t.plannedHours} hrs planned` : ''})`
+        : `You were assigned: "${t.title}" (${t.plannedHours} hrs planned)`;
 
-        if (t.assignee?.email) {
-          await sendTaskAssignmentEmail({
-            to: t.assignee.email,
-            assigneeName: t.assignee.name,
-            assignerName: user.name,
-            projectName: phase.project.name,
-            taskTitle: t.title,
-            priority: t.priority,
-            plannedStart: t.plannedStart,
-            plannedEnd: t.plannedEnd,
-            plannedHours: t.plannedHours,
-            frequency: t.frequency,
-            dailyHours: t.dailyHours,
-          });
-        }
-      } catch (notifyErr) {
-        console.error('[Tasks] Failed to send assignment notification/email:', notifyErr);
+      void createNotification({
+        companyId,
+        userId: t.assigneeId!,
+        projectId: phase ? phase.projectId : undefined,
+        title: isGeneral ? 'New General Task Assigned' : 'New Task Assigned',
+        message: bodyMessage,
+        type: 'task_assignment',
+        linkUrl: phase ? `/projects/${phase.projectId}` : '/general-tasks',
+      }).catch((notifyErr) => {
+        console.error('[Tasks] Failed to send assignment notification:', notifyErr);
+      });
+
+      if (t.assignee?.email) {
+        void sendTaskAssignmentEmail({
+          to: t.assignee.email,
+          assigneeName: t.assignee.name,
+          assignerName: user.name,
+          projectName: phase ? phase.project.name : null,
+          isGeneralTask: isGeneral,
+          category: t.category,
+          description: t.description,
+          ctaPath: phase ? `/projects/${phase.projectId}` : '/general-tasks',
+          taskTitle: t.title,
+          priority: t.priority,
+          plannedStart: t.plannedStart,
+          plannedEnd: t.plannedEnd,
+          plannedHours: t.plannedHours,
+          frequency: t.frequency,
+          dailyHours: t.dailyHours,
+        }).catch((err) => {
+          console.error(isGeneral ? '[GeneralTask Email Failed]' : '[Tasks] Assignment email failed:', err);
+        });
       }
     }
 
-    // Self-task notification to higher-ranked project members (no email; never for private tasks)
-    const selfTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId === ctx.userId);
+    // Self-task notification to higher-ranked members (no email; never for private tasks)
+    const selfTasks = createdTasks.filter((t) =>
+      phase
+        ? !t.isPrivate && t.assigneeId === ctx.userId
+        : !t.isPrivate && (!t.assigneeId || t.assigneeId === ctx.userId)
+    );
     if (selfTasks.length > 0) {
       try {
-        const [memberships, projectOwner] = await Promise.all([
-          prisma.projectMembership.findMany({
-            where: { projectId: phase.projectId },
-            include: {
-              user: {
-                select: {
-                  id: true,
-                  role: true,
-                  roleDefinition: { select: { rank: true } },
+        const selfTask = selfTasks[0];
+        if (phase) {
+          const [memberships, projectOwner] = await Promise.all([
+            prisma.projectMembership.findMany({
+              where: { projectId: phase.projectId },
+              include: {
+                user: {
+                  select: {
+                    id: true,
+                    role: true,
+                    roleDefinition: { select: { rank: true } },
+                  },
                 },
               },
-            },
-          }),
-          prisma.user.findUnique({
-            where: { id: phase.project.ownerId },
-            select: {
-              id: true,
-              role: true,
-              roleDefinition: { select: { rank: true } },
-            },
-          }),
-        ]);
+            }),
+            prisma.user.findUnique({
+              where: { id: phase.project.ownerId },
+              select: {
+                id: true,
+                role: true,
+                roleDefinition: { select: { rank: true } },
+              },
+            }),
+          ]);
 
-        const candidateMap = new Map<string, { id: string; role?: string | null; roleDefinition?: { rank: number } | null }>();
-        if (projectOwner) candidateMap.set(projectOwner.id, projectOwner);
-        for (const m of memberships) {
-          if (m.user) candidateMap.set(m.user.id, m.user);
-        }
+          const candidateMap = new Map<string, { id: string; role?: string | null; roleDefinition?: { rank: number } | null }>();
+          if (projectOwner) candidateMap.set(projectOwner.id, projectOwner);
+          for (const m of memberships) {
+            if (m.user) candidateMap.set(m.user.id, m.user);
+          }
 
-        const selfTask = selfTasks[0];
-        for (const [memberId, memberUser] of candidateMap.entries()) {
-          if (memberId === ctx.userId) continue;
-          const memberRank = resolveEffectiveRank(memberUser);
-          if (memberRank < ctx.roleRank) {
-            await createNotification({
+          for (const [memberId, memberUser] of candidateMap.entries()) {
+            if (memberId === ctx.userId) continue;
+            const memberRank = resolveEffectiveRank(memberUser);
+            if (memberRank < ctx.roleRank) {
+              void createNotification({
+                companyId,
+                userId: memberId,
+                projectId: phase.projectId,
+                title: 'New Self-Assigned Task',
+                message: `${user.name} created a self-assigned task "${selfTask.title}" in ${phase.project.name}.`,
+                type: 'self_task_created',
+                linkUrl: `/projects/${phase.projectId}`,
+              }).catch((err) => {
+                console.error('[Tasks] Self-task notification failed:', err);
+              });
+            }
+          }
+        } else {
+          // Case A — Self-added general task: notify Reporting Manager + CEO + CTO (In-App + Socket.IO + Web Push; NO email)
+          const selfUserRecord = await prisma.user.findUnique({
+            where: { id: ctx.userId },
+            select: { managerId: true },
+          });
+
+          const [managerUser, leadershipUsers] = await Promise.all([
+            selfUserRecord?.managerId
+              ? prisma.user.findFirst({
+                  where: { id: selfUserRecord.managerId, companyId, deletedAt: null },
+                  select: { id: true },
+                })
+              : Promise.resolve(null),
+            prisma.user.findMany({
+              where: {
+                companyId,
+                deletedAt: null,
+                OR: [
+                  { role: { in: ['CEO', 'CTO'], mode: 'insensitive' } },
+                  {
+                    roleDefinition: {
+                      isActive: true,
+                      isSuperAdmin: false,
+                      name: { in: ['CEO', 'CTO'], mode: 'insensitive' },
+                    },
+                  },
+                ],
+              },
+              select: { id: true },
+            }),
+          ]);
+
+          const recipientIds = new Set<string>();
+          if (managerUser) {
+            recipientIds.add(managerUser.id);
+          }
+          for (const leader of leadershipUsers) {
+            recipientIds.add(leader.id);
+          }
+          recipientIds.delete(ctx.userId);
+
+          const body = `${user.name} added a general task: "${selfTask.title}" (${selfTask.category || 'General Tasks'}${selfTask.plannedHours ? `, ${selfTask.plannedHours} hrs` : ''})`;
+          for (const recipientId of recipientIds) {
+            void createNotification({
               companyId,
-              userId: memberId,
-              projectId: phase.projectId,
-              title: 'New Self-Assigned Task',
-              message: `${user.name} created a self-assigned task "${selfTask.title}" in ${phase.project.name}.`,
+              userId: recipientId,
+              title: 'General Task Added',
+              message: body,
               type: 'self_task_created',
-              linkUrl: `/projects/${phase.projectId}`,
+              linkUrl: '/general-tasks',
+              isPush: true,
+            }).catch((err) => {
+              console.error('[GeneralTask Notification Failed]', err);
             });
           }
         }
       } catch (notifyErr) {
-        console.error('[Tasks] Failed to notify higher-ranked members for self-task:', notifyErr);
+        console.error('[Tasks] Failed to notify leadership/manager for self-task:', notifyErr);
       }
     }
 
@@ -768,7 +942,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
     delete data.dueDate;
     delete data.assigneeIds;
 
-    let effectiveProjectId = task.phase.projectId;
+    let effectiveProjectId: string | null = task.phase?.projectId ?? null;
     if (data.phaseId && data.phaseId !== task.phaseId) {
       const targetPhase = await prisma.phase.findFirst({
         where: { id: String(data.phaseId), project: { companyId } },
@@ -777,7 +951,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       if (!targetPhase) {
         return res.status(400).json({ error: 'Target phase does not belong to this company.' });
       }
-      if (targetPhase.projectId !== task.phase.projectId) {
+      if (task.phase && targetPhase.projectId !== task.phase.projectId) {
         return res.status(403).json({ error: 'Moving tasks across projects is not permitted.' });
       }
       effectiveProjectId = targetPhase.projectId;
@@ -788,16 +962,21 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       if (depId === task.id) {
         return res.status(400).json({ error: 'A task cannot depend on itself.' });
       }
+      const depWhere: any = {
+        id: depId,
+        ...buildTaskVisibilityWhere(companyId, user.id),
+      };
+      if (effectiveProjectId) {
+        depWhere.phase = { projectId: effectiveProjectId };
+      } else {
+        depWhere.phaseId = null;
+      }
       const depTask = await prisma.task.findFirst({
-        where: {
-          id: depId,
-          ...buildTaskVisibilityWhere(companyId, user.id),
-          phase: { projectId: effectiveProjectId },
-        },
+        where: depWhere,
         select: { id: true },
       });
       if (!depTask) {
-        return res.status(400).json({ error: 'Blocking dependency task does not exist in this project.' });
+        return res.status(400).json({ error: 'Blocking dependency task does not exist in this scope.' });
       }
       data.dependsOn = depId;
     }
@@ -834,9 +1013,12 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       (incomingAssigneeIds !== undefined && incomingAssigneeIds.length > 1);
 
     if (isChangingAssignees) {
-      if (!canAssignProjectTasks(ctx, task.phase.project)) {
+      const canReassign = task.phase?.project
+        ? canAssignProjectTasks(ctx, task.phase.project)
+        : ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || ctx.allSubordinateIds.length > 0;
+      if (!canReassign) {
         return res.status(403).json({
-          error: 'Forbidden: Only authorized project managers or executives can reassign tasks.',
+          error: 'Forbidden: Only authorized managers or executives can reassign tasks.',
         });
       }
     }
@@ -911,7 +1093,7 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
         where: { id: task.id },
         data,
         include: {
-          assignee: { select: { id: true, name: true, avatarUrl: true } },
+          assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
           createdBy: { select: { id: true, name: true } },
           qualityChecks: true,
         },
@@ -946,25 +1128,78 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
         extraCreated.push(created);
       }
 
-      for (const uid of allTargetAssigneeIds) {
-        await tx.projectMembership.upsert({
-          where: {
-            projectId_userId: {
+      if (task.phase?.project) {
+        for (const uid of allTargetAssigneeIds) {
+          await tx.projectMembership.upsert({
+            where: {
+              projectId_userId: {
+                projectId: task.phase.project.id,
+                userId: uid,
+              },
+            },
+            update: {},
+            create: {
               projectId: task.phase.project.id,
               userId: uid,
+              role: 'Member',
             },
-          },
-          update: {},
-          create: {
-            projectId: task.phase.project.id,
-            userId: uid,
-            role: 'Member',
-          },
-        });
+          });
+        }
       }
 
       return { updated: updatedTask, createdTasks: extraCreated };
     });
+
+    // Notify newly assigned users on edit/reassignment (never for private tasks)
+    const reassignedTargets: any[] = [];
+    if (!updated.isPrivate && updated.assigneeId && updated.assigneeId !== task.assigneeId && updated.assigneeId !== ctx.userId) {
+      reassignedTargets.push(updated);
+    }
+    for (const extra of createdTasks) {
+      if (!extra.isPrivate && extra.assigneeId && extra.assigneeId !== ctx.userId) {
+        reassignedTargets.push(extra);
+      }
+    }
+    for (const t of reassignedTargets) {
+      const isGeneral = !task.phase?.project;
+      const bodyMessage = isGeneral
+        ? `You were assigned: "${t.title}" (${t.category || 'General Tasks'}${t.plannedHours ? `, ${t.plannedHours} hrs planned` : ''})`
+        : `${user.name} assigned you: "${t.title}" (${t.plannedHours} hrs planned)`;
+
+      void createNotification({
+        companyId,
+        userId: t.assigneeId!,
+        projectId: task.phase?.project?.id,
+        title: isGeneral ? 'New General Task Assigned' : 'Task Assigned to You',
+        message: bodyMessage,
+        type: 'task_assignment',
+        linkUrl: task.phase?.project ? `/projects/${task.phase.project.id}` : '/general-tasks',
+      }).catch((notifyErr) => {
+        console.error('[Tasks] Failed to notify on task reassignment:', notifyErr);
+      });
+
+      if (t.assignee?.email) {
+        void sendTaskAssignmentEmail({
+          to: t.assignee.email,
+          assigneeName: t.assignee.name,
+          assignerName: user.name,
+          projectName: task.phase?.project?.name || null,
+          isGeneralTask: isGeneral,
+          category: t.category,
+          description: t.description,
+          ctaPath: task.phase?.project ? `/projects/${task.phase.project.id}` : '/general-tasks',
+          taskTitle: t.title,
+          priority: t.priority,
+          plannedStart: t.plannedStart,
+          plannedEnd: t.plannedEnd,
+          plannedHours: t.plannedHours,
+          frequency: t.frequency,
+          dailyHours: t.dailyHours,
+        }).catch((err) => {
+          console.error(isGeneral ? '[GeneralTask Email Failed]' : '[Tasks] Reassignment email failed:', err);
+        });
+      }
+    }
 
     res.json({ ...updated, createdTasks });
   } catch (error: any) {
@@ -1060,6 +1295,22 @@ router.post('/:id/state', async (req: AuthRequest, res: Response) => {
         qualityChecks: true,
       },
     });
+
+    if (!task.isPrivate && task.createdById && task.createdById !== user.id && (state === 'Blocked' || state === 'Completed') && task.state !== state) {
+      try {
+        await createNotification({
+          companyId: req.tenantId!,
+          userId: task.createdById,
+          projectId: task.phase?.project?.id,
+          title: state === 'Blocked' ? 'Task Marked Blocked' : 'Task Completed',
+          message: `${user.name} marked "${task.title}" as ${state}.`,
+          type: state === 'Blocked' ? 'task_blocked' : 'task_assignment',
+          linkUrl: task.phase?.project ? `/projects/${task.phase.project.id}` : '/general-tasks',
+        });
+      } catch (notifyErr) {
+        console.error('[Tasks] Failed to notify on state change:', notifyErr);
+      }
+    }
 
     res.json(updated);
   } catch (error: any) {
@@ -1392,8 +1643,8 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
     });
 
     // If project is baselined or task was baselined, record in Change Log (never for private tasks)
-    const isProjectBaselined = !!task.phase.project.baselineId;
-    if ((isProjectBaselined || task.isBaselined) && !task.isPrivate) {
+    const isProjectBaselined = !!task.phase?.project?.baselineId;
+    if (task.phase && (isProjectBaselined || task.isBaselined) && !task.isPrivate) {
       await prisma.changeLogEntry.create({
         data: {
           projectId: task.phase.projectId,

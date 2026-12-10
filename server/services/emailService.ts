@@ -834,7 +834,11 @@ export interface SendTaskAssignmentEmailParams {
   to: string;
   assigneeName: string;
   assignerName: string;
-  projectName: string;
+  projectName?: string | null;
+  isGeneralTask?: boolean;
+  category?: string | null;
+  description?: string | null;
+  ctaPath?: string;
   taskTitle: string;
   priority: string;
   plannedStart: Date;
@@ -851,12 +855,16 @@ export interface SendTaskAssignmentEmailParams {
 export async function sendTaskAssignmentEmail(
   params: SendTaskAssignmentEmailParams
 ): Promise<{ delivered: boolean; mockLogged?: boolean }> {
+  const isStandalone = Boolean(params.isGeneralTask || !params.projectName);
   try {
     const {
       to,
       assigneeName,
       assignerName,
       projectName,
+      category,
+      description,
+      ctaPath,
       taskTitle,
       priority,
       plannedStart,
@@ -866,9 +874,15 @@ export async function sendTaskAssignmentEmail(
       dailyHours,
     } = params;
 
-    const from = getFromAddress();
-    const transporter = getTransporter();
     const portalUrl = resolvePortalUrl();
+    const contextLabel = projectName
+      ? projectName
+      : category
+        ? `General Tasks — ${category}`
+        : 'General Tasks';
+    const targetPath = ctaPath || (isStandalone ? '/general-tasks' : '/projects');
+    const ctaUrl = `${portalUrl}${targetPath.startsWith('/') ? targetPath : `/${targetPath}`}`;
+    const ctaLabel = isStandalone ? 'Open General Tasks' : 'Open PugArch Projects';
 
     const timeZone = getAppTimeZone();
     const fmtDate = (d: Date) =>
@@ -888,18 +902,20 @@ export async function sendTaskAssignmentEmail(
           ? `Weekly (${plannedHours} hrs planned)`
           : `One-time (${plannedHours} hrs planned)`;
 
-    const subject = `New Task Assigned: ${taskTitle} (${projectName})`;
+    const subject = isStandalone
+      ? `New General Task Assigned: ${taskTitle} (${contextLabel})`
+      : `New Task Assigned: ${taskTitle} (${contextLabel})`;
     const text = `
 Hello ${assigneeName || 'Team Member'},
 
-${assignerName} has assigned you a new task in "${projectName}":
+${assignerName} has assigned you a new ${isStandalone ? 'general task' : 'task'} in "${contextLabel}":
 
-Task: ${taskTitle}
+Task: ${taskTitle}${description ? `\nDescription: ${description}` : ''}${isStandalone && category ? `\nCategory: ${category}` : ''}
 Priority: ${priority}
 Schedule: ${startStr} to ${endStr}
 Effort: ${scheduleLabel}
 
-View your tasks on PugArch: ${portalUrl}/projects
+View your tasks on PugArch: ${ctaUrl}
 
 —
 PugArch Projects Cloud
@@ -919,20 +935,21 @@ PugArch Projects Cloud
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#FFFFFF;border-radius:20px;border:1px solid #EAE3D5;overflow:hidden;">
           <tr>
             <td style="padding:24px 28px;border-bottom:1px solid #F0EAE0;background-color:#FBF9F4;">
-              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#C85A32;">Task Assignment</div>
+              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#C85A32;">${isStandalone ? 'General Task Assignment' : 'Task Assignment'}</div>
               <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;color:#231E1B;">${taskTitle}</h1>
             </td>
           </tr>
           <tr>
             <td style="padding:24px 28px;font-size:14px;line-height:1.6;color:#4B443D;">
               <p style="margin:0 0 16px;">Hello <strong>${assigneeName || 'Team Member'}</strong>,</p>
-              <p style="margin:0 0 16px;"><strong>${assignerName}</strong> assigned you a task in <strong>${projectName}</strong>.</p>
+              <p style="margin:0 0 16px;"><strong>${assignerName}</strong> assigned you a ${isStandalone ? 'general task' : 'task'} in <strong>${contextLabel}</strong>.</p>${description ? `<p style="margin:0 0 16px;font-size:13px;color:#5D554D;">${description}</p>` : ''}
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#FAF8F4;border:1px solid #EBE4D5;border-radius:12px;padding:14px 16px;margin-bottom:20px;font-size:13px;">
+                ${isStandalone && category ? `<tr><td style="padding:4px 0;color:#70675D;width:110px;">Category</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${category}</td></tr>` : ''}
                 <tr><td style="padding:4px 0;color:#70675D;width:110px;">Priority</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${priority}</td></tr>
                 <tr><td style="padding:4px 0;color:#70675D;">Dates</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${startStr} – ${endStr}</td></tr>
                 <tr><td style="padding:4px 0;color:#70675D;">Effort</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${scheduleLabel}</td></tr>
               </table>
-              <a href="${portalUrl}/projects" style="display:inline-block;padding:10px 20px;background-color:#C85A32;color:#FFFFFF;text-decoration:none;border-radius:999px;font-size:13px;font-weight:600;">Open PugArch Projects</a>
+              <a href="${ctaUrl}" style="display:inline-block;padding:10px 20px;background-color:#C85A32;color:#FFFFFF;text-decoration:none;border-radius:999px;font-size:13px;font-weight:600;">${ctaLabel}</a>
             </td>
           </tr>
         </table>
@@ -943,9 +960,15 @@ PugArch Projects Cloud
 </html>`.trim();
 
     const result = await deliverMail({ to, subject, text, html });
+    if (!result.delivered && !result.unconfigured && isStandalone) {
+      console.error('[GeneralTask Email Failed]', { to, taskTitle });
+    }
     return { delivered: result.delivered, mockLogged: result.unconfigured };
   } catch (err: any) {
-    console.error('[EmailService] Failed to send task assignment email:', err?.message || err);
+    console.error(
+      isStandalone ? '[GeneralTask Email Failed]' : '[EmailService] Failed to send task assignment email:',
+      err?.message || err
+    );
     return { delivered: false };
   }
 }

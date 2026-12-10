@@ -17,7 +17,8 @@ export const TaskCreateSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(120, 'Title cannot exceed 120 characters'),
     description: TaskDescriptionSchema,
-    phaseId: z.string().min(1, 'Phase is required'),
+    phaseId: z.string().min(1, 'Phase is required').nullable().optional(),
+    category: z.string().trim().max(50).nullable().optional(),
     assigneeId: z.string().nullable().optional(),
     assigneeIds: z.array(z.string().min(1)).max(50).optional(),
     priority: z.enum(['Low', 'Normal', 'High']).default('Normal'),
@@ -52,7 +53,8 @@ export const TaskUpdateSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(120, 'Title cannot exceed 120 characters').optional(),
     description: TaskDescriptionSchema,
-    phaseId: z.string().min(1, 'Phase is required').optional(),
+    phaseId: z.string().min(1, 'Phase is required').nullable().optional(),
+    category: z.string().trim().max(50).nullable().optional(),
     assigneeId: z.string().nullable().optional(),
     assigneeIds: z.array(z.string().min(1)).max(50).optional(),
     priority: z.enum(['Low', 'Normal', 'High']).optional(),

@@ -360,7 +360,15 @@ export function canViewTask(
   if (ctx.isExecutive) return true;
 
   const projectId = task.phase?.projectId;
-  if (!projectId || !ctx.authorizedProjectIds.includes(projectId)) {
+  if (!projectId) {
+    // Standalone (non-project) task visibility
+    if (ctx.bypassPermissions || ctx.roleRank <= 2) return true;
+    if (task.createdById === ctx.userId || task.assigneeId === ctx.userId) return true;
+    if (task.assigneeId && ctx.allSubordinateIds.includes(task.assigneeId)) return true;
+    return false;
+  }
+
+  if (!ctx.authorizedProjectIds.includes(projectId)) {
     return false;
   }
 
@@ -395,18 +403,18 @@ export function canUpdateTask(
 
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
 
-  // User can update their own assigned task
+  // User can update their own assigned task (or standalone task they created)
   if (task.assigneeId === ctx.userId) return true;
+  if (!task.phase?.projectId && task.createdById === ctx.userId) return true;
 
   // Project owner can update any task in their project
   if (task.phase?.project?.ownerId === ctx.userId) return true;
 
-  // Authorized manager can update subordinate's tasks in authorized projects
+  // Authorized manager can update subordinate's tasks (in authorized projects or standalone)
   if (
     task.assigneeId &&
     ctx.allSubordinateIds.includes(task.assigneeId) &&
-    task.phase?.projectId &&
-    ctx.authorizedProjectIds.includes(task.phase.projectId)
+    (!task.phase?.projectId || ctx.authorizedProjectIds.includes(task.phase.projectId))
   ) {
     return true;
   }
@@ -430,7 +438,10 @@ export function canDeleteTask(
   }
 
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
-  return task.phase?.project?.ownerId === ctx.userId;
+  if (!task.phase?.project) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
+  return task.phase.project.ownerId === ctx.userId;
 }
 
 /**
