@@ -1,10 +1,8 @@
 import dotenv from 'dotenv';
 import path from 'path';
 
-if (!process.env.DATABASE_URL || !process.env.APP_URL) {
-  dotenv.config({ path: path.join(process.cwd(), 'backend', '.env') });
-  dotenv.config({ path: path.join(process.cwd(), '.env') });
-}
+dotenv.config({ path: path.join(process.cwd(), 'backend', '.env') });
+dotenv.config({ path: path.join(process.cwd(), '.env') });
 dotenv.config();
 
 import express, { Request, Response, NextFunction } from 'express';
@@ -44,6 +42,8 @@ import rolesRouter from './server/routes/roles.js';
 import permissionsRouter from './server/routes/permissions.js';
 import leaveRouter from './server/routes/leave.js';
 import employeeCornerRouter from './server/routes/employeeCorner.js';
+import attendanceRouter from './server/routes/attendance.js';
+import payslipsRouter from './server/routes/payslips.js';
 import superAdminRouter from './server/routes/superAdmin.js';
 import { processDueReminders } from './server/services/reminderService.js';
 
@@ -210,6 +210,8 @@ app.use('/api/portfolio', requireTenantContext, portfolioRouter);
 app.use('/api', requireTenantContext, documentsRouter);
 app.use('/api/leave', requireTenantContext, leaveRouter);
 app.use('/api/employee-corner', requireTenantContext, requireEmployeeCornerEnabled, employeeCornerRouter);
+app.use('/api/attendance', requireTenantContext, attendanceRouter);
+app.use('/api/payslips', requireTenantContext, payslipsRouter);
 
 // Global Express error handler
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
